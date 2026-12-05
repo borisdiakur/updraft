@@ -1,0 +1,31 @@
+A
+800
+OBJ
+
+# Updraft second-wave lenticular cloud.
+#
+# Much smaller and significantly dimmer/wispier companion asset for the
+# second lift wave (55% scale, ~70% lower density).
+
+TEXTURE lenticular_particle.png
+PARTICLE_SYSTEM lenticular_particle_second.pss
+
+POINT_COUNTS 0 0 0 0
+
+ATTR_LOD 0 12000
+
+ANIM_begin
+
+EMITTER lenticular_lower_long 0.0 -71.5 0.0 -4.0 0.0 0.0 0
+EMITTER lenticular_lower_wide 0.0 -57.7 0.0 3.0 0.0 0.0 0
+
+EMITTER lenticular_middle_long 0.0 -39.8 0.0 3.0 0.0 0.0 0
+EMITTER lenticular_middle_wide 0.0 -26.1 0.0 -2.0 0.0 0.0 0
+
+EMITTER lenticular_upper_long 0.0 -6.8 0.0 -2.0 0.0 0.0 0
+EMITTER lenticular_upper_wide 0.0 -1.3 0.0 2.0 0.0 0.0 0
+
+EMITTER lenticular_core_long 0.0 -32.4 0.0 -1.5 0.0 0.0 0
+EMITTER lenticular_core_wide 0.0 -28.0 0.0 1.5 0.0 0.0 0
+
+ANIM_end

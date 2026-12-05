@@ -1,0 +1,40 @@
+A
+800
+OBJ
+
+# Updraft particle-only lenticular-cloud visual asset.
+#
+# Local X is the ridge-parallel long axis, local Y is vertical, and local
+# Z is cross-ridge. Each height level is made from a long narrow particle
+# volume plus a shorter wide volume. Their union creates bevel-like corners
+# instead of a single rectangular footprint.
+#
+# This revision halves the vertical separation relative to the lowest layer
+# (-130 m) while retaining the slight paired-emitter yaw offsets.
+
+TEXTURE lenticular_particle.png
+PARTICLE_SYSTEM lenticular_particle.pss
+
+POINT_COUNTS 0 0 0 0
+
+ATTR_LOD 0 12000
+
+ANIM_begin
+
+# Lowest / widest footprint: unchanged, preserving the flat lower reference.
+EMITTER lenticular_lower_long 0.0 -130.0 0.0 -4.0 0.0 0.0 0
+EMITTER lenticular_lower_wide 0.0 -105.0 0.0  3.0 0.0 0.0 0
+
+# Main body: moved halfway toward the lower-layer reference height.
+EMITTER lenticular_middle_long 0.0 -72.5 0.0  3.0 0.0 0.0 0
+EMITTER lenticular_middle_wide 0.0 -47.5 0.0 -2.0 0.0 0.0 0
+
+# Smaller upper crown: moved halfway toward the lower-layer reference height.
+EMITTER lenticular_upper_long 0.0 -12.5 0.0 -2.0 0.0 0.0 0
+EMITTER lenticular_upper_wide 0.0  -2.5 0.0  2.0 0.0 0.0 0
+
+# Compact inner mass: moved halfway toward the lower-layer reference height.
+EMITTER lenticular_core_long 0.0 -59.0 0.0 -1.5 0.0 0.0 0
+EMITTER lenticular_core_wide 0.0 -51.0 0.0  1.5 0.0 0.0 0
+
+ANIM_end

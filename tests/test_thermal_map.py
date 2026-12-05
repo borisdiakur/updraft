@@ -1,0 +1,272 @@
+import math
+import sys
+import types
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+from updraft.constants import (
+    CLOUD_THERMAL_BASE_NONE_AGL_M,
+    CLOUD_THERMAL_SOURCE_HOLD_SECONDS,
+    THERMAL_DRIFT_MAX_DISTANCE_M,
+    THERMAL_OVERCAST_COVERAGE_PERCENT,
+)
+from updraft.settings import Settings
+from updraft.thermal_map import ThermalMap, core_lift_factor
+
+
+def make_weather(**overrides):
+    weather = types.SimpleNamespace(
+        available=True,
+        solar_available=True,
+        solar_elevation_degrees=45.0,
+        solar_azimuth_degrees=180.0,
+        wind_speed_mps=5.0,
+        wind_direction_degrees=270.0,
+        temperature_c=20.0,
+        surface_temperature_c=24.0,
+        dewpoint_c=10.0,
+        ground_msl_m=500.0,
+        precipitation_on_aircraft_ratio=0.0,
+        cloud_layers=[
+            {
+                "type": "Cumulus",
+                "coverage_percent": 30.0,
+                "base_msl_m": 1800.0,
+                "top_msl_m": 2800.0,
+            }
+        ],
+    )
+    for k, v in overrides.items():
+        setattr(weather, k, v)
+    return weather
+
+
+class StubTerrain:
+    def __init__(self, available=True, elevation_msl_m=500.0, is_wet=False):
+        self.available = available
+        self.elevation_msl_m = elevation_msl_m
+        self.is_wet = is_wet
+
+    def sample_location(self, _lat, _lon, _alt):
+        return {
+            "elevation_msl_m": self.elevation_msl_m,
+            "normal_x": 0.0,
+            "normal_y": 1.0,
+            "normal_z": 0.0,
+            "is_wet": self.is_wet,
+        }
+
+
+class StubRadar:
+    def __init__(self, cells=None, lat=47.0, lon=11.0):
+        self.available = bool(cells)
+        self.latitude = lat
+        self.longitude = lon
+        self.revision = 1
+        self._cells = cells or []
+
+    def fresh_cells(self):
+        return self._cells
+
+    def distance_m(self, lat_a, lon_a, lat_b, lon_b):
+        north = (lat_b - lat_a) * 111320.0
+        east = (lon_b - lon_a) * 111320.0 * math.cos(math.radians(lat_a))
+        return math.hypot(north, east)
+
+    def cloud_above(self, _lat, _lon, alt_msl_m):
+        if not self._cells:
+            return None
+        above = self._cells[0]["base_msl_m"] - alt_msl_m
+        return above if above > 0.0 else None
+
+    def sample_at(self, lat, lon):
+        for cell in self._cells:
+            if self.distance_m(lat, lon, cell["latitude"], cell["longitude"]) <= 2500.0:
+                return cell
+        return None
+
+
+class TestCoreLiftFactor(unittest.TestCase):
+    def test_profile_center_radius_and_outside(self):
+        self.assertEqual(core_lift_factor(0.0, 200.0, 150.0), 1.0)
+        self.assertAlmostEqual(core_lift_factor(200.0, 200.0, 150.0), 0.0)
+        self.assertEqual(core_lift_factor(250.0, 200.0, 150.0), 0.0)
+        self.assertEqual(core_lift_factor(0.0, 0.0, 0.0), 0.0)
+        self.assertAlmostEqual(core_lift_factor(100.0, 200.0, 180.0), 2.0 ** (-0.25))
+
+
+class TestThermalMap(unittest.TestCase):
+    def test_cloud_signature_filtering(self):
+        tmap = ThermalMap()
+        settings = Settings()
+        weather = make_weather()
+
+        cumulus_cell = {
+            "base_msl_m": 1800.0,
+            "top_msl_m": 2800.0,
+            "cloud_ratio": 0.45,
+            "precipitation_ratio": 0.0,
+        }
+        sig = tmap._cloud_signature(cumulus_cell, weather, settings)
+        self.assertIsNotNone(sig)
+        self.assertEqual(sig["cloud_type"], "Cumulus")
+
+        cirrus_weather = make_weather(
+            cloud_layers=[
+                {
+                    "type": "Cirrus",
+                    "coverage_percent": 50.0,
+                    "base_msl_m": 1800.0,
+                    "top_msl_m": 2800.0,
+                }
+            ]
+        )
+        self.assertIsNone(tmap._cloud_signature(cumulus_cell, cirrus_weather, settings))
+
+        high_cell = dict(
+            cumulus_cell,
+            base_msl_m=weather.ground_msl_m + CLOUD_THERMAL_BASE_NONE_AGL_M + 100.0,
+            top_msl_m=weather.ground_msl_m + CLOUD_THERMAL_BASE_NONE_AGL_M + 800.0,
+        )
+        self.assertIsNone(tmap._cloud_signature(high_cell, weather, settings))
+
+        cb_weather = make_weather(
+            cloud_layers=[
+                {
+                    "type": "Cumulonimbus",
+                    "coverage_percent": 40.0,
+                    "base_msl_m": 1800.0,
+                    "top_msl_m": 9000.0,
+                }
+            ]
+        )
+        settings.cloud_thermal_storms_enabled = False
+        self.assertIsNone(tmap._cloud_signature(cumulus_cell, cb_weather, settings))
+        settings.cloud_thermal_storms_enabled = True
+        cb_sig = tmap._cloud_signature(cumulus_cell, cb_weather, settings)
+        self.assertIsNotNone(cb_sig)
+        self.assertTrue(cb_sig["storm"])
+
+    def test_stratus_allowed_only_when_convective_and_not_overcast(self):
+        tmap = ThermalMap()
+        settings = Settings()
+        cell = {
+            "base_msl_m": 1400.0,
+            "top_msl_m": 2200.0,
+            "cloud_ratio": 0.40,
+            "precipitation_ratio": 0.0,
+        }
+        scattered = make_weather(
+            cloud_layers=[
+                {
+                    "type": "Stratus",
+                    "coverage_percent": 35.0,
+                    "base_msl_m": 1400.0,
+                    "top_msl_m": 2200.0,
+                }
+            ]
+        )
+        self.assertIsNotNone(tmap._cloud_signature(cell, scattered, settings))
+
+        overcast = make_weather(
+            cloud_layers=[
+                {
+                    "type": "Stratus",
+                    "coverage_percent": THERMAL_OVERCAST_COVERAGE_PERCENT,
+                    "base_msl_m": 1400.0,
+                    "top_msl_m": 2200.0,
+                }
+            ]
+        )
+        self.assertIsNone(tmap._cloud_signature(cell, overcast, settings))
+
+    def test_stable_source_holds_cloud_mode_against_brief_drop(self):
+        tmap = ThermalMap()
+        self.assertEqual(tmap._stable_source("cloud", 0.25), "cloud")
+        tmap.source = "cloud"
+        self.assertEqual(
+            tmap._stable_source("terrain", CLOUD_THERMAL_SOURCE_HOLD_SECONDS / 2.0),
+            "cloud",
+        )
+        self.assertEqual(
+            tmap._stable_source("terrain", CLOUD_THERMAL_SOURCE_HOLD_SECONDS),
+            "terrain",
+        )
+
+    def test_automatic_rejection_and_heating_and_sky_factors(self):
+        tmap = ThermalMap()
+        settings = Settings()
+
+        self.assertEqual(
+            tmap._automatic_rejection(make_weather(solar_elevation_degrees=2.0), settings),
+            "Rejected: sun below thermal threshold",
+        )
+        self.assertEqual(
+            tmap._automatic_rejection(make_weather(precipitation_on_aircraft_ratio=0.2), settings),
+            "Rejected: precipitation",
+        )
+
+        cool_low = make_weather(solar_elevation_degrees=10.0, surface_temperature_c=5.0)
+        warm_high = make_weather(solar_elevation_degrees=45.0, surface_temperature_c=28.0)
+        self.assertGreater(tmap._heating_factor(warm_high), tmap._heating_factor(cool_low))
+
+        clear_sky = make_weather(cloud_layers=[])
+        cirrus_sky = make_weather(
+            cloud_layers=[{"type": "Cirrus", "coverage_percent": 80.0}]
+        )
+        thick_stratus = make_weather(
+            cloud_layers=[{"type": "Stratus", "coverage_percent": 90.0}]
+        )
+        self.assertEqual(tmap._sky_factor(clear_sky), 1.0)
+        self.assertGreater(tmap._sky_factor(cirrus_sky), 0.5)
+        self.assertEqual(tmap._sky_factor(thick_stratus), 0.0)
+
+    def test_drift_offset_moves_downwind_and_caps_distance(self):
+        tmap = ThermalMap()
+        weather = make_weather(wind_direction_degrees=270.0, wind_speed_mps=20.0)
+        east, north, dist, height = tmap._drift_offset(500.0, 2500.0, weather)
+        self.assertGreater(east, 0.0)
+        self.assertAlmostEqual(north, 0.0, places=3)
+        self.assertEqual(height, 2000.0)
+        self.assertLessEqual(dist, THERMAL_DRIFT_MAX_DISTANCE_M)
+
+    def test_end_to_end_cloud_and_blue_thermal_updates(self):
+        tmap = ThermalMap()
+        settings = Settings()
+        settings.cloud_thermal_frequency = 1.0
+        weather = make_weather()
+        terrain = StubTerrain()
+        radar = StubRadar(
+            cells=[
+                {
+                    "latitude": 47.005,
+                    "longitude": 11.005,
+                    "base_msl_m": 1800.0,
+                    "top_msl_m": 2900.0,
+                    "cloud_ratio": 0.65,
+                    "precipitation_ratio": 0.0,
+                }
+            ]
+        )
+
+        tmap.update(47.0, 11.0, 1200.0, terrain, weather, settings, 0.25, radar)
+        self.assertEqual(tmap.source, "cloud")
+        self.assertTrue(tmap.candidates)
+        self.assertTrue(all(c["status"] == "Eligible" for c in tmap.candidates))
+
+        # Blue thermal fallback when cloud thermals disabled
+        settings.cloud_thermals_enabled = False
+        tmap_blue = ThermalMap()
+        for _ in range(120):
+            tmap_blue.update(47.0, 11.0, 1200.0, terrain, weather, settings, 0.25, None)
+            if tmap_blue.scan_generation_complete:
+                break
+        self.assertTrue(tmap_blue.scan_generation_complete)
+        self.assertEqual(tmap_blue.source, "terrain")
+        self.assertTrue(tmap_blue.candidates)
+
+
+if __name__ == "__main__":
+    unittest.main()

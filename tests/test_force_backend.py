@@ -1,0 +1,198 @@
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
+if "XPPython3" not in sys.modules:
+    _xp_pkg = types.ModuleType("XPPython3")
+    _xp_pkg.xp = mock.MagicMock()
+    _xp_pkg.xp_imgui = mock.MagicMock()
+    sys.modules["XPPython3"] = _xp_pkg
+
+from updraft.force_backend import ForceBackend
+from updraft.settings import Settings
+
+
+class FakeXP:
+    def __init__(self):
+        self.values = {
+            "sim/flightmodel/forces/fnrml_plug_acf": 0.0,
+            "sim/flightmodel/forces/faxil_plug_acf": 0.0,
+            "sim/flightmodel/forces/L_plug_acf": 0.0,
+        }
+
+    def findDataRef(self, path):
+        return path if path in self.values else None
+
+    def getDataf(self, ref):
+        return self.values[ref]
+
+    def setDataf(self, ref, value):
+        self.values[ref] = value
+
+
+def make_aircraft(**overrides):
+    ac = types.SimpleNamespace(
+        paused=False,
+        replay=False,
+        agl_m=500.0,
+        vertical_speed_fpm=0.0,
+        roll_degrees=0.0,
+        true_heading_degrees=0.0,
+        true_airspeed_mps=25.0,
+        mass_kg=500.0,
+    )
+    for k, v in overrides.items():
+        setattr(ac, k, v)
+    return ac
+
+
+def make_candidate(**overrides):
+    cand = {
+        "key": "c1",
+        "status": "Eligible",
+        "thermal_height_agl_m": 500.0,
+        "max_height_agl_m": 2000.0,
+        "lifecycle_factor": 1.0,
+        "in_cloud_lift_factor": 1.0,
+        "environment_factor": 1.0,
+        "placement_quality": 1.0,
+        "distance_m": 0.0,
+        "relative_east_m": 0.0,
+        "relative_north_m": 0.0,
+        "core_radius_m": 250.0,
+        "sink_ring_inner_radius_m": 320.0,
+        "sink_ring_outer_radius_m": 550.0,
+    }
+    cand.update(overrides)
+    return cand
+
+
+class TestForceBackend(unittest.TestCase):
+    def setUp(self):
+        self.fake_xp = FakeXP()
+        self.patcher = mock.patch("updraft.force_backend.xp", self.fake_xp)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+        self.backend = ForceBackend()
+        self.backend.find_datarefs()
+        self.settings = Settings()
+
+    def test_safety_gates_suspend_forces(self):
+        tmap = types.SimpleNamespace(candidates=[make_candidate()])
+        wmap = types.SimpleNamespace(environment_eligible=False, wave_bands=[], rotor_zone=None)
+
+        for ac_overrides, setting_overrides in (
+            ({"paused": True}, {}),
+            ({"replay": True}, {}),
+            ({"agl_m": 20.0}, {}),
+            ({}, {"master_enabled": False}),
+        ):
+            settings = Settings()
+            for k, v in setting_overrides.items():
+                setattr(settings, k, v)
+            self.backend.last_normal_force_n = 500.0
+            self.backend.update(make_aircraft(**ac_overrides), tmap, wmap, settings, 0.05)
+            self.assertEqual(self.backend.last_normal_force_n, 0.0)
+            self.assertEqual(self.backend.active_effect, "None")
+
+    def test_thermal_core_applies_lift_axial_force_and_climb_limiter(self):
+        tmap = types.SimpleNamespace(candidates=[make_candidate()])
+        wmap = types.SimpleNamespace(
+            environment_eligible=False,
+            environment_message="gate closed",
+            wave_bands=[],
+            rotor_zone=None,
+        )
+
+        self.backend.update(make_aircraft(vertical_speed_fpm=0.0), tmap, wmap, self.settings, 0.1)
+        self.assertEqual(self.backend.active_effect, "Core")
+        self.assertGreater(self.backend.last_normal_force_n, 0.0)
+        self.assertLess(self.backend.last_axial_force_n, 0.0)
+        self.assertEqual(self.backend.climb_limit_factor, 1.0)
+
+        # Above climb cutoff, climb limit factor drops to zero
+        self.backend.update(
+            make_aircraft(vertical_speed_fpm=self.settings.force_climb_limit_fpm + 50.0),
+            tmap,
+            wmap,
+            self.settings,
+            0.1,
+        )
+        self.assertEqual(self.backend.climb_limit_factor, 0.0)
+
+    def test_sink_enclosure_cancels_opposing_rings_but_keeps_flank(self):
+        opposing = [
+            make_candidate(key="w", distance_m=420.0, relative_east_m=-420.0, relative_north_m=0.0),
+            make_candidate(key="e", distance_m=420.0, relative_east_m=420.0, relative_north_m=0.0),
+        ]
+        effect = self.backend.find_effect(
+            make_aircraft(),
+            types.SimpleNamespace(candidates=opposing),
+            self.settings,
+        )
+        self.assertIsNotNone(effect)
+        self.assertAlmostEqual(effect["strength_mps"], 0.0, places=5)
+
+        flank = [
+            make_candidate(key="e1", distance_m=420.0, relative_east_m=420.0, relative_north_m=0.0),
+            make_candidate(key="e2", distance_m=430.0, relative_east_m=430.0, relative_north_m=0.0),
+        ]
+        flank_effect = self.backend.find_effect(
+            make_aircraft(),
+            types.SimpleNamespace(candidates=flank),
+            self.settings,
+        )
+        self.assertIsNotNone(flank_effect)
+        self.assertLess(flank_effect["strength_mps"], -0.1)
+
+    def test_path_force_scales_inversely_with_airspeed(self):
+        slow = self.backend.path_force_for_climb(2.0, make_aircraft(true_airspeed_mps=20.0), 1500.0)
+        fast = self.backend.path_force_for_climb(2.0, make_aircraft(true_airspeed_mps=40.0), 1500.0)
+        self.assertLess(slow, 0.0)
+        self.assertAlmostEqual(slow, 2.0 * fast, places=3)
+
+    def test_roll_calibration_pulse_and_wave_force(self):
+        ac = make_aircraft(agl_m=400.0)
+        self.backend.start_roll_calibration_pulse(ac, self.settings)
+        self.assertGreater(self.backend.roll_calibration_remaining_seconds, 0.0)
+
+        tmap = types.SimpleNamespace(candidates=[])
+        wmap = types.SimpleNamespace(
+            environment_eligible=True,
+            environment_message="steady",
+            altitude_factor=1.0,
+            wave_bands=[
+                {
+                    "kind": "Lift",
+                    "strength": 1.0,
+                    "center_relative_east_m": 0.0,
+                    "center_relative_north_m": 0.0,
+                    "bearing_degrees": 0.0,
+                    "half_length_m": 2000.0,
+                    "half_width_m": 1000.0,
+                }
+            ],
+            rotor_zone=None,
+        )
+        self.backend.update(ac, tmap, wmap, self.settings, 0.05)
+        self.assertEqual(self.backend.active_effect, "Roll calibration")
+        self.assertEqual(
+            self.fake_xp.values["sim/flightmodel/forces/L_plug_acf"],
+            self.settings.force_roll_calibration_moment_nm,
+        )
+
+        # After pulse expires, wave force engages when enabled
+        self.settings.wave_force_enabled = True
+        self.backend.roll_calibration_remaining_seconds = 0.0
+        self.backend.update(ac, tmap, wmap, self.settings, 0.1)
+        self.assertEqual(self.backend.wave_active_zone_kind, "Lift")
+        self.assertGreater(self.backend.last_wave_normal_force_n, 0.0)
+
+
+if __name__ == "__main__":
+    unittest.main()
