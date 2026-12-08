@@ -26,6 +26,7 @@ The goal is believable, controllable soaring logic while preserving X-Plane base
   - `thermal_map.py` — cloud-marked and terrain/solar procedural thermal placement, drift, and lifecycle.
   - `wave_map.py` — regional terrain ridge detection, steady-wind gating, and lee-wave/rotor geometry.
   - `lenticular_clouds.py` — X-Plane OBJ instancing for lenticular wave clouds; each wave gets a main cloud and a dim companion of a different shape, picked at random from `LENTICULAR_CLOUD_NAMES` (expects assets under `Resources/plugins/PythonPlugins/updraft/clouds/`).
+  - `thermal_datarefs.py` — read-only `updraft/thermals/*` datarefs (contract in the module docstring) so other plugins, e.g. BirdWorld, can read the active thermals.
   - `force_backend.py` — additive normal/axial force and roll-moment application (`fnrml_plug_acf`, `faxil_plug_acf`, `L_plug_acf`) with AGL, pause/replay, and climb-rate safety gates.
   - `ui.py` — ImGui diagnostic map and settings/calibration panel.
   - `settings.py`, `settings_store.py`, `constants.py` — configuration, persistence (`Updraft_settings.json`), and tuning constants.

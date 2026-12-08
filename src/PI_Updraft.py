@@ -14,6 +14,7 @@ from .updraft.constants import (
 from .updraft.cloud_radar import CloudRadar
 from .updraft.force_backend import ForceBackend
 from .updraft.lenticular_clouds import LenticularCloudRenderer
+from .updraft.thermal_datarefs import ThermalDatarefs
 from .updraft.settings import Settings
 from .updraft.settings_store import load_settings, save_settings
 from .updraft.terrain_state import TerrainState
@@ -44,6 +45,7 @@ class PythonInterface:
         self.weather_state = WeatherState()
         self.terrain_state = TerrainState()
         self.thermal_map = ThermalMap()
+        self.thermal_datarefs = ThermalDatarefs()
         self.wave_map = WaveMap()
         self.lenticular_cloud_renderer = LenticularCloudRenderer()
         self.cloud_radar = CloudRadar()
@@ -65,6 +67,7 @@ class PythonInterface:
         self.aircraft_state.true_heading_degrees = 0.0
 
         self.terrain_state.create_probe()
+        self.thermal_datarefs.register()
 
         self.menu_id = xp.createMenu(
             name=PLUGIN_NAME,
@@ -117,6 +120,7 @@ class PythonInterface:
         self.save_current_settings()
         self.unregister_flight_loop()
         self.terrain_state.destroy_probe()
+        self.thermal_datarefs.unregister()
 
         if self.toggle_window_command is not None:
             xp.unregisterCommandHandler(
@@ -146,6 +150,7 @@ class PythonInterface:
     def XPluginDisable(self):
         self.force_backend.clear("Force effects cleared: plugin disabled.")
         self.lenticular_cloud_renderer.clear()
+        self.thermal_datarefs.clear()
         self.cloud_radar.stop()
         self.save_current_settings()
         self.unregister_flight_loop()
@@ -296,6 +301,13 @@ class PythonInterface:
                 elapsed_since_last_call,
             )
 
+        self.run_step(
+            "thermal datarefs",
+            self.thermal_datarefs.publish,
+            self.thermal_map,
+            self.weather_state,
+            self.settings,
+        )
         self.run_step(
             "lenticular clouds",
             self.lenticular_cloud_renderer.update,

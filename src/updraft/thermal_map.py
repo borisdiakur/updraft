@@ -1748,6 +1748,73 @@ class ThermalMap:
             height,
         )
 
+    def drift_saturation_height_m(self, weather):
+        """Height above ground at which the thermal's wind drift stops growing.
+
+        Below it the drift grows linearly with height. It stops at the
+        transport-time limit, or earlier in strong wind at the distance limit.
+        """
+        transport_height_m = (
+            THERMAL_DRIFT_MAX_TRANSPORT_SECONDS
+            * THERMAL_DRIFT_REFERENCE_CLIMB_MPS
+        )
+
+        if (
+            weather is None
+            or not weather.available
+            or weather.wind_speed_mps <= 0.0
+        ):
+            return transport_height_m
+
+        return min(
+            transport_height_m,
+            THERMAL_DRIFT_MAX_DISTANCE_M
+            * THERMAL_DRIFT_REFERENCE_CLIMB_MPS
+            / weather.wind_speed_mps,
+        )
+
+    def soaring_profile(self, candidate, weather):
+        """Where and how big a thermal is over its soarable height.
+
+        The thermal leans downwind: at height h above ground its centre is
+        displaced from the ground position by
+        drift * min(1, h / drift_full_height_agl_m). The core radius grows
+        linearly from core_radius_m at the ground to core_radius_top_m at
+        top_agl_m. Neither depends on where the aircraft is.
+        """
+        profile_height_agl_m = candidate.get(
+            "cloud_base_agl_m",
+            candidate["max_height_agl_m"],
+        )
+        top_agl_m = max(
+            1.0,
+            min(candidate["max_height_agl_m"], profile_height_agl_m),
+        )
+        ground_msl_m = candidate["terrain_elevation_msl_m"]
+        drift_east_m, drift_north_m, _, _ = self._drift_offset(
+            ground_msl_m,
+            ground_msl_m + top_agl_m,
+            weather,
+        )
+        core_radius_top_m, _, _ = self._geometry_at_height(
+            candidate,
+            top_agl_m,
+            profile_height_agl_m,
+        )
+
+        return {
+            "ground_msl_m": ground_msl_m,
+            "top_agl_m": top_agl_m,
+            "core_radius_m": candidate["base_core_radius_m"],
+            "core_radius_top_m": core_radius_top_m,
+            "drift_east_m": drift_east_m,
+            "drift_north_m": drift_north_m,
+            "drift_full_height_agl_m": min(
+                top_agl_m,
+                self.drift_saturation_height_m(weather),
+            ),
+        }
+
     def _altitude_factor(self, height, max_height_agl_m):
         if height >= max_height_agl_m:
             return 0.0
