@@ -36,7 +36,7 @@ class Settings:
     wave_force_enabled: bool = True
     wave_strength_mps: float = 4.0
     wave_force_per_mps_n: float = 290.0
-    wave_force_maximum_normal_n: float = 900.0
+    wave_force_maximum_normal_n: float = 1800.0
     wave_force_normal_ramp_n_per_second: float = 500.0
     wave_force_gate_close_ramp_n_per_second: float = 4000.0
     wave_rotor_enabled: bool = True
@@ -47,7 +47,7 @@ class Settings:
     THERMAL_STRENGTH_MIN_MPS = 0.0
     THERMAL_STRENGTH_MAX_MPS = 6.0
     WAVE_STRENGTH_MIN_MPS = 0.0
-    WAVE_STRENGTH_MAX_MPS = 4.0
+    WAVE_STRENGTH_MAX_MPS = 6.0
     THERMAL_GATE_MODES = ("automatic", "always_allow", "manual_only")
 
     def validate(self):
@@ -170,8 +170,8 @@ class Settings:
         self.wave_strength_mps = self.clamp_float(
             self.wave_strength_mps,
             1.0,
-            0.0,
-            4.0,
+            self.WAVE_STRENGTH_MIN_MPS,
+            self.WAVE_STRENGTH_MAX_MPS,
         )
         self.wave_force_per_mps_n = self.clamp_float(
             self.wave_force_per_mps_n,

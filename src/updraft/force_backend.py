@@ -6,6 +6,8 @@ from .constants import (
     STANDARD_GRAVITY_MPS2,
     THERMAL_FORCE_FALLBACK_MASS_KG,
     THERMAL_FORCE_MINIMUM_AIRSPEED_MPS,
+    WAVE_ZONE_CORE_ALONG_FRACTION,
+    WAVE_ZONE_CORE_CROSS_FRACTION,
 )
 from .thermal_map import core_lift_factor
 
@@ -291,10 +293,16 @@ class ForceBackend:
             return "Wave gate open: no lift, sink, or rotor zone contains the glider."
 
         strength_mps = zone["strength_mps"] * altitude_factor
+        # The cap must never cut off lift the strength setting allows:
+        # raising the wave strength raises the cap with it.
+        maximum_normal_n = max(
+            settings.wave_force_maximum_normal_n,
+            settings.wave_strength_mps * settings.wave_force_per_mps_n,
+        )
         target_normal = max(
-            -settings.wave_force_maximum_normal_n,
+            -maximum_normal_n,
             min(
-                settings.wave_force_maximum_normal_n,
+                maximum_normal_n,
                 strength_mps * settings.wave_force_per_mps_n,
             ),
         )
@@ -309,7 +317,7 @@ class ForceBackend:
             self.path_force_for_climb(
                 strength_mps,
                 aircraft_state,
-                settings.wave_force_maximum_normal_n,
+                maximum_normal_n,
             ),
             settings.wave_force_normal_ramp_n_per_second,
             elapsed_seconds,
@@ -545,8 +553,20 @@ class ForceBackend:
         if abs(along) >= half_length or abs(cross) >= half_width:
             return 0.0
 
-        along_fade = 1.0 - self.smoothstep(abs(along) / half_length)
-        cross_fade = math.cos(0.5 * math.pi * abs(cross) / half_width)
+        # Full strength in a flat core, fading only towards the edges.
+        along_fade = 1.0 - self.smoothstep(
+            (abs(along) / half_length - WAVE_ZONE_CORE_ALONG_FRACTION)
+            / (1.0 - WAVE_ZONE_CORE_ALONG_FRACTION)
+        )
+        cross_fade = math.cos(
+            0.5
+            * math.pi
+            * max(
+                0.0,
+                (abs(cross) / half_width - WAVE_ZONE_CORE_CROSS_FRACTION)
+                / (1.0 - WAVE_ZONE_CORE_CROSS_FRACTION),
+            )
+        )
 
         return along_fade * cross_fade
 

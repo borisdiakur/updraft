@@ -25,6 +25,11 @@ class TestSettings(unittest.TestCase):
         self.assertFalse(settings.master_enabled)
         self.assertEqual(settings.thermal_strength_mps, 6.0)
         self.assertEqual(settings.wave_strength_mps, 0.0)
+
+        settings.wave_strength_mps = 99.0
+        settings.validate()
+        self.assertEqual(settings.wave_strength_mps, Settings.WAVE_STRENGTH_MAX_MPS)
+        self.assertEqual(Settings.WAVE_STRENGTH_MAX_MPS, 6.0)
         self.assertEqual(settings.thermal_gate_mode, "automatic")
         self.assertAlmostEqual(settings.cloud_thermal_frequency, 0.80)
 

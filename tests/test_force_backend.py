@@ -150,6 +150,41 @@ class TestForceBackend(unittest.TestCase):
         self.assertIsNotNone(flank_effect)
         self.assertLess(flank_effect["strength_mps"], -0.1)
 
+    def test_wave_strength_setting_raises_the_normal_force_cap(self):
+        self.settings.wave_force_enabled = True
+        self.settings.wave_strength_mps = 6.0
+        self.settings.wave_force_per_mps_n = 290.0
+        self.settings.wave_force_maximum_normal_n = 900.0
+        self.settings.wave_force_normal_ramp_n_per_second = 100000.0
+        wmap = types.SimpleNamespace(
+            environment_eligible=True,
+            environment_message="steady",
+            altitude_factor=1.0,
+            wave_bands=[
+                {
+                    "kind": "Lift",
+                    "strength": 1.0,
+                    "center_relative_east_m": 0.0,
+                    "center_relative_north_m": 0.0,
+                    "bearing_degrees": 0.0,
+                    "half_length_m": 2000.0,
+                    "half_width_m": 1000.0,
+                }
+            ],
+            rotor_zone=None,
+        )
+
+        for _ in range(5):
+            self.backend.update(
+                make_aircraft(agl_m=400.0),
+                types.SimpleNamespace(candidates=[]),
+                wmap,
+                self.settings,
+                0.1,
+            )
+
+        self.assertAlmostEqual(self.backend.last_wave_normal_force_n, 6.0 * 290.0)
+
     def test_path_force_scales_inversely_with_airspeed(self):
         slow = self.backend.path_force_for_climb(2.0, make_aircraft(true_airspeed_mps=20.0), 1500.0)
         fast = self.backend.path_force_for_climb(2.0, make_aircraft(true_airspeed_mps=40.0), 1500.0)
@@ -192,6 +227,41 @@ class TestForceBackend(unittest.TestCase):
         self.backend.update(ac, tmap, wmap, self.settings, 0.1)
         self.assertEqual(self.backend.wave_active_zone_kind, "Lift")
         self.assertGreater(self.backend.last_wave_normal_force_n, 0.0)
+
+
+class TestWaveZoneProfile(unittest.TestCase):
+    def factor(self, along_m, cross_m, half_length_m=2000.0, half_width_m=1000.0):
+        zone = {
+            "center_relative_east_m": -cross_m,
+            "center_relative_north_m": -along_m,
+            "bearing_degrees": 0.0,
+            "half_length_m": half_length_m,
+            "half_width_m": half_width_m,
+        }
+
+        return ForceBackend().zone_containment_factor(zone, None)
+
+    def test_core_of_a_zone_has_full_strength(self):
+        self.assertAlmostEqual(self.factor(0.0, 0.0), 1.0)
+        self.assertAlmostEqual(self.factor(900.0, 0.0), 1.0)  # within 50% along
+        self.assertAlmostEqual(self.factor(0.0, 350.0), 1.0)  # within 40% across
+
+    def test_strength_fades_to_zero_at_the_edges(self):
+        self.assertLess(self.factor(1500.0, 0.0), 1.0)
+        self.assertGreater(self.factor(1500.0, 0.0), 0.0)
+        self.assertLess(self.factor(0.0, 700.0), 1.0)
+        self.assertGreater(self.factor(0.0, 700.0), 0.0)
+        self.assertEqual(self.factor(2000.0, 0.0), 0.0)
+        self.assertEqual(self.factor(0.0, 1000.0), 0.0)
+
+    def test_average_strength_inside_a_zone_is_well_above_a_third(self):
+        samples = [
+            self.factor(along, cross)
+            for along in range(-1900, 2000, 100)
+            for cross in range(-950, 1000, 50)
+        ]
+
+        self.assertGreater(sum(samples) / len(samples), 0.5)
 
 
 if __name__ == "__main__":

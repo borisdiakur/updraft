@@ -1222,7 +1222,7 @@ class ControlPanel:
             state = (
                 "fading out"
                 if source.get("removing", False)
-                else "persistent"
+                else source.get("state", "candidate")
             )
             eligibility = source.get(
                 "eligibility_message",

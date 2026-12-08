@@ -94,6 +94,14 @@ class WaveMap:
 
         if self._detection_due(just_completed):
             self.regional_scan_generation += 1
+            # Source timers run on wall-clock time between detections, not
+            # on the tick length, because detection runs far less often
+            # than every tick. Capped so a long scan or a stall does not
+            # promote a new source in one step.
+            detection_elapsed = min(
+                self.seconds_since_detection,
+                WAVE_DETECTION_MAX_ELAPSED_SECONDS,
+            )
             self.seconds_since_detection = 0.0
             self.detection_dirty = False
             self.last_detection_bearing_degrees = (
@@ -101,15 +109,17 @@ class WaveMap:
             )
             self._update_sources(
                 self._candidates(self.regional_cells),
-                elapsed_seconds,
+                detection_elapsed,
             )
 
         self._advance_source_lifecycle(elapsed_seconds)
+        self._merge_overlapping_sources()
         self._expire_sources(
             latitude,
             longitude,
             elapsed_seconds,
         )
+        self._assess_source_groups()
         self._assess_source_eligibility()
         self._update_render_strengths(elapsed_seconds)
         self._build_geometry()
@@ -394,9 +404,30 @@ class WaveMap:
             (wind_x * step, wind_y * step)
             for step in range(1, WAVE_LEE_PROFILE_CELLS + 1)
         ]
+        upwind_offsets = [
+            (-wind_x * step, -wind_y * step)
+            for step in range(1, WAVE_LEE_PROFILE_CELLS + 1)
+        ]
         lines = {}
 
         for (x_index, y_index), elevation in elevations.items():
+            # A crest has no higher ground just upwind. Without this the
+            # whole lee flank of a mountain counts as a crest.
+            if any(
+                (
+                    upwind := elevation_at(
+                        (
+                            round(x_index + offset_x),
+                            round(y_index + offset_y),
+                        )
+                    )
+                )
+                is not None
+                and upwind > elevation + WAVE_CREST_UPWIND_TOLERANCE_M
+                for offset_x, offset_y in upwind_offsets
+            ):
+                continue
+
             lee_drop = 0.0
 
             for offset_x, offset_y in downwind_offsets:
@@ -487,24 +518,35 @@ class WaveMap:
             for step in (1, -1):
                 current = entry
                 next_line = line_key + step
+                misses = 0
 
-                while next_line in lines:
-                    following = self._next_on_crest(
-                        lines[next_line],
-                        current,
-                        next_line,
-                        used,
-                        maximum_gap,
-                        penalty,
+                # A saddle or notch in the crest leaves a few rows
+                # without a crest cell. Carry on across up to
+                # WAVE_CREST_MAX_GAP_ROWS of them.
+                while misses <= WAVE_CREST_MAX_GAP_ROWS:
+                    following = (
+                        self._next_on_crest(
+                            lines[next_line],
+                            current,
+                            next_line,
+                            used,
+                            maximum_gap,
+                            penalty,
+                        )
+                        if next_line in lines
+                        else None
                     )
 
                     if following is None:
-                        break
+                        misses += 1
+                        next_line += step
+                        continue
 
                     chain[next_line] = following
                     used.add((next_line, following[2], following[3]))
                     current = following
                     next_line += step
+                    misses = 0
 
             accepted = self._add_candidate(
                 candidates,
@@ -564,27 +606,52 @@ class WaveMap:
             )
             for entry in run
         ]
-        center_east_m = sum(point[0] for point in points) / len(points)
-        center_north_m = sum(point[1] for point in points) / len(points)
+        full_center_east_m = sum(point[0] for point in points) / len(points)
+        full_center_north_m = sum(point[1] for point in points) / len(points)
 
         axis_east, axis_north = self._principal_axis(
             points,
-            center_east_m,
-            center_north_m,
+            full_center_east_m,
+            full_center_north_m,
         )
         projections = [
-            (point[0] - center_east_m) * axis_east
-            + (point[1] - center_north_m) * axis_north
+            (point[0] - full_center_east_m) * axis_east
+            + (point[1] - full_center_north_m) * axis_north
             for point in points
         ]
-        span_m = max(projections) - min(projections)
 
-        if span_m < WAVE_MIN_CONTIGUOUS_RIDGE_SPAN_M:
+        if max(projections) - min(projections) < (
+            WAVE_MIN_CONTIGUOUS_RIDGE_SPAN_M
+        ):
             return False
 
+        # The source is only as long as the crest itself. The chain also
+        # runs down the flanks, which would make an isolated peak look
+        # like a ridge as wide as its whole foot.
+        crest = self._crest_segment(run)
+        crest_points = [
+            (
+                entry[2] * WAVE_REGIONAL_SPACING_M,
+                entry[3] * WAVE_REGIONAL_SPACING_M,
+            )
+            for entry in crest
+        ]
+        center_east_m = sum(point[0] for point in crest_points) / len(
+            crest_points
+        )
+        center_north_m = sum(point[1] for point in crest_points) / len(
+            crest_points
+        )
+        crest_projections = [
+            (point[0] - center_east_m) * axis_east
+            + (point[1] - center_north_m) * axis_north
+            for point in crest_points
+        ]
+        span_m = max(crest_projections) - min(crest_projections)
+
         bearing_degrees = self._bearing(axis_east, axis_north)
-        mean_drop_m = sum(entry[0] for entry in run) / len(run)
-        crest_elevation_msl_m = max(entry[4] for entry in run)
+        mean_drop_m = sum(entry[0] for entry in crest) / len(crest)
+        crest_elevation_msl_m = max(entry[4] for entry in crest)
         crosswind_angle_degrees = self._axis_difference(
             self.wind_to_bearing_degrees,
             bearing_degrees,
@@ -606,7 +673,12 @@ class WaveMap:
                 "span_m": span_m,
                 "mean_drop_m": mean_drop_m,
                 "crest_elevation_msl_m": crest_elevation_msl_m,
-                "half_length_m": self._band_half_length(span_m, run),
+                "half_length_m": self._band_half_length(
+                    span_m,
+                    crest,
+                    axis_east,
+                    axis_north,
+                ),
                 "score": (
                     span_m
                     * mean_drop_m
@@ -620,6 +692,28 @@ class WaveMap:
         )
 
         return True
+
+    def _crest_segment(self, run):
+        """Contiguous part of the chain near the top of the crest.
+
+        "Near" is half the ridge's own relief, so a high ridge keeps its
+        length over small dips while a lone cone is cut to its summit.
+        """
+        peak = max(range(len(run)), key=lambda index: run[index][4])
+        mean_drop_m = sum(entry[0] for entry in run) / len(run)
+        floor = run[peak][4] - max(
+            WAVE_CREST_ELEVATION_BAND_M,
+            WAVE_CREST_BAND_RELIEF_FRACTION * mean_drop_m,
+        )
+        first = last = peak
+
+        while first > 0 and run[first - 1][4] >= floor:
+            first -= 1
+
+        while last < len(run) - 1 and run[last + 1][4] >= floor:
+            last += 1
+
+        return run[first : last + 1]
 
     def _principal_axis(self, points, center_east_m, center_north_m):
         east_east = 0.0
@@ -640,15 +734,33 @@ class WaveMap:
 
         return math.cos(angle), math.sin(angle)
 
-    def _band_half_length(self, span_m, run):
-        minimum_x, maximum_x, minimum_y, maximum_y = self.regional_bounds
-        truncated = any(
-            entry[2] <= minimum_x + 1
-            or entry[2] >= maximum_x - 1
-            or entry[3] <= minimum_y + 1
-            or entry[3] >= maximum_y - 1
-            for entry in (run[0], run[-1])
+    def _band_half_length(self, span_m, run, axis_east, axis_north):
+        first, last = run[0], run[-1]
+        first_along = first[2] * axis_east + first[3] * axis_north
+        last_along = last[2] * axis_east + last[3] * axis_north
+        sign = -1.0 if first_along <= last_along else 1.0
+        ends = (
+            (first, sign),
+            (last, -sign),
         )
+
+        # The crest is cut off only if it would carry on, along its own
+        # axis, into terrain that has not been scanned. A peak that merely
+        # sits near the edge of the scan is not cut off.
+        truncated = False
+
+        for entry, direction in (
+            ends if first is not last else ((first, 1.0), (first, -1.0))
+        ):
+            beyond = self.regional_cells.get(
+                (
+                    round(entry[2] + 1.5 * direction * axis_east),
+                    round(entry[3] + 1.5 * direction * axis_north),
+                )
+            )
+
+            if beyond is None or not beyond["attempted"]:
+                truncated = True
 
         if truncated:
             return WAVE_BAND_MAX_HALF_LENGTH_M
@@ -663,10 +775,12 @@ class WaveMap:
             1.0,
             mean_drop_m / WAVE_STRONG_RELIEF_M,
         )
-        span_factor = min(
-            1.0,
-            span_m / WAVE_STRONG_RIDGE_SPAN_M,
-        )
+        # A crest wider than about one wavelength (twice the band
+        # spacing) behaves like a long ridge; a narrower one, such as a
+        # lone peak, still makes a wave, only somewhat weaker.
+        span_factor = WAVE_SPAN_STRENGTH_FLOOR + (
+            1.0 - WAVE_SPAN_STRENGTH_FLOOR
+        ) * min(1.0, span_m / (2.0 * self._band_spacing()))
 
         return max(
             0.05,
@@ -735,12 +849,107 @@ class WaveMap:
             ):
                 continue
 
-            if len(active) < WAVE_MAX_SOURCES:
-                source = self._new_source(candidate)
-                active.append(source)
-                matched.add(id(candidate))
+            if len(active) >= WAVE_MAX_SOURCES:
+                continue
+
+            revived = self._revivable_source(candidate, fading)
+
+            if revived is not None:
+                fading.remove(revived)
+                self._revive_source(revived, candidate)
+                active.append(revived)
+            else:
+                active.append(self._new_source(candidate))
+
+            matched.add(id(candidate))
 
         self.regional_sources = active + fading
+
+    def _revivable_source(self, candidate, fading):
+        """Nearest fading source whose footprint the candidate overlaps.
+
+        Reusing it avoids a second source (and a second set of lenticular
+        clouds) stacked on the one that is still fading out.
+        """
+        nearest = None
+        nearest_distance = float("inf")
+
+        for source in fading:
+            if "faded_from" not in source:
+                continue
+
+            if not self._source_footprints_overlap(candidate, source):
+                continue
+
+            distance = math.hypot(
+                candidate["east_m"] - source["east_m"],
+                candidate["north_m"] - source["north_m"],
+            )
+
+            if distance < nearest_distance:
+                nearest = source
+                nearest_distance = distance
+
+        return nearest
+
+    def _revive_source(self, source, candidate):
+        source["state"] = source.pop("faded_from")
+        source["removing"] = False
+        source["crossfade_remaining_seconds"] = 0.0
+        source["missing_seconds"] = 0.0
+        source["relocation_seconds"] = 0.0
+        source["ineligible_seconds"] = 0.0
+        source["terrain_strength"] = candidate["terrain_strength"]
+        source["span_m"] = candidate["span_m"]
+        source["mean_drop_m"] = candidate["mean_drop_m"]
+        source["score"] = candidate["score"]
+        source["half_length_m"] = candidate["half_length_m"]
+        source["crest_elevation_msl_m"] = candidate[
+            "crest_elevation_msl_m"
+        ]
+        source["target_east_m"] = candidate["east_m"]
+        source["target_north_m"] = candidate["north_m"]
+        source["target_latitude"] = candidate["latitude"]
+        source["target_longitude"] = candidate["longitude"]
+        source["target_bearing_degrees"] = candidate["bearing_degrees"]
+
+    def _begin_fade(self, source, revivable=True):
+        if revivable:
+            source["faded_from"] = source["state"]
+        else:
+            source.pop("faded_from", None)
+
+        source["state"] = "fading"
+        source["removing"] = True
+        source["crossfade_remaining_seconds"] = (
+            WAVE_SOURCE_REPLACEMENT_CROSSFADE_SECONDS
+        )
+
+    def _merge_overlapping_sources(self):
+        """Fade the weaker of any two live sources on the same ridge."""
+        live = sorted(
+            (
+                source
+                for source in self.regional_sources
+                if not source.get("removing", False)
+            ),
+            key=lambda source: (
+                source["state"] == "active",
+                source["confidence"],
+                source["score"],
+            ),
+            reverse=True,
+        )
+        kept = []
+
+        for source in live:
+            if any(
+                self._source_footprints_overlap(source, keeper)
+                for keeper in kept
+            ):
+                self._begin_fade(source, revivable=False)
+            else:
+                kept.append(source)
 
     def _confirm_source(self, source, candidate, elapsed_seconds):
         source["missing_seconds"] = 0.0
@@ -751,6 +960,8 @@ class WaveMap:
             + WAVE_SOURCE_CONFIDENCE_RISE_PER_SECOND * elapsed_seconds,
         )
         source["terrain_strength"] = candidate["terrain_strength"]
+        source["span_m"] = candidate["span_m"]
+        source["mean_drop_m"] = candidate["mean_drop_m"]
         source["score"] = candidate["score"]
         source["half_length_m"] = candidate["half_length_m"]
         source["crest_elevation_msl_m"] = candidate[
@@ -806,22 +1017,12 @@ class WaveMap:
         if (
             source["state"] == "candidate"
             and source["confidence"] <= 0.0
-        ):
-            source["removing"] = True
-            source["state"] = "fading"
-            source["crossfade_remaining_seconds"] = (
-                WAVE_SOURCE_REPLACEMENT_CROSSFADE_SECONDS
-            )
-        elif (
+        ) or (
             source["state"] == "active"
             and source["missing_seconds"]
             >= WAVE_SOURCE_MISSING_GRACE_SECONDS
         ):
-            source["state"] = "fading"
-            source["removing"] = True
-            source["crossfade_remaining_seconds"] = (
-                WAVE_SOURCE_REPLACEMENT_CROSSFADE_SECONDS
-            )
+            self._begin_fade(source)
 
     def _advance_source_lifecycle(self, elapsed_seconds):
         for source in self.regional_sources:
@@ -977,6 +1178,8 @@ class WaveMap:
             "target_north_m": candidate["north_m"],
             "target_bearing_degrees": candidate["bearing_degrees"],
             "terrain_strength": candidate["terrain_strength"],
+            "span_m": candidate["span_m"],
+            "mean_drop_m": candidate["mean_drop_m"],
             "half_length_m": candidate["half_length_m"],
             "strength": 0.0,
             "render_strength": 0.0,
@@ -1027,11 +1230,7 @@ class WaveMap:
                 if dist <= WAVE_REGIONAL_RETENTION_M:
                     retained.append(source)
                 else:
-                    source["removing"] = True
-                    source["state"] = "fading"
-                    source["crossfade_remaining_seconds"] = (
-                        WAVE_SOURCE_REPLACEMENT_CROSSFADE_SECONDS
-                    )
+                    self._begin_fade(source, revivable=False)
                     retained.append(source)
 
         self.regional_sources = retained
@@ -1149,6 +1348,76 @@ class WaveMap:
             normalized[0] + 360.0 - normalized[-1],
         )
         return 360.0 - largest_gap
+
+    def _assess_source_groups(self):
+        """Let short ridges that line up strengthen one another.
+
+        A row of short ridges along the same crest line, as in the Alps,
+        forces a wave much like one long ridge. Sources with the same
+        orientation, side by side across the wind within a wavelength or
+        so, are grouped and their spans added up for terrain strength.
+        """
+        sources = [
+            source
+            for source in self.regional_sources
+            if not source.get("removing", False)
+            and "span_m" in source
+            and "mean_drop_m" in source
+        ]
+        unvisited = list(sources)
+
+        while unvisited:
+            group = [unvisited.pop()]
+            queue = list(group)
+
+            while queue:
+                current = queue.pop()
+                linked = [
+                    other
+                    for other in unvisited
+                    if self._sources_line_up(current, other)
+                ]
+
+                for other in linked:
+                    unvisited.remove(other)
+
+                group.extend(linked)
+                queue.extend(linked)
+
+            group_span_m = sum(source["span_m"] for source in group)
+
+            for source in group:
+                source["group_span_m"] = group_span_m
+                source["group_size"] = len(group)
+                source["terrain_strength"] = self._terrain_strength(
+                    source["mean_drop_m"],
+                    group_span_m,
+                )
+
+    def _sources_line_up(self, first, second):
+        if (
+            self._axis_difference(
+                first["bearing_degrees"],
+                second["bearing_degrees"],
+            )
+            > WAVE_SOURCE_FOOTPRINT_AXIS_DIFFERENCE_DEGREES
+        ):
+            return False
+
+        east = second["east_m"] - first["east_m"]
+        north = second["north_m"] - first["north_m"]
+        along_east, along_north = self._vector(
+            first["bearing_degrees"],
+            1.0,
+        )
+        along = east * along_east + north * along_north
+        cross = east * along_north - north * along_east
+        gap = abs(along) - (first["span_m"] + second["span_m"]) / 2.0
+
+        return (
+            abs(cross) <= WAVE_GROUP_MAX_CROSS_M
+            and gap <= WAVE_GROUP_MAX_GAP_M
+        )
 
     def _assess_source_eligibility(self):
         for source in self.regional_sources:
