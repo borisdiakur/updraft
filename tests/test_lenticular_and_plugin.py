@@ -1,3 +1,4 @@
+import random
 import sys
 import tempfile
 import types
@@ -23,7 +24,10 @@ from src.updraft import force_backend as src_force_backend
 from src.updraft import lenticular_clouds as src_lenticular_clouds
 from src.updraft import terrain_state as src_terrain_state
 from src.updraft import weather_state as src_weather_state
-from updraft.constants import LENTICULAR_CREATE_MIN_SOURCE_STRENGTH
+from updraft.constants import (
+    LENTICULAR_CREATE_MIN_SOURCE_STRENGTH,
+    LENTICULAR_CLOUD_NAMES,
+)
 from updraft.lenticular_clouds import LenticularCloudRenderer
 from updraft.settings import Settings
 
@@ -87,6 +91,7 @@ class TestLenticularCloudRenderer(unittest.TestCase):
             cloud_layers=[
                 {"type": "Cumulonimbus", "base_msl_m": 2500.0, "top_msl_m": 3000.0},
                 {"type": "Stratus", "base_msl_m": 2800.0, "top_msl_m": 3200.0},
+                {"type": "Altostratus", "base_msl_m": 2000.0, "top_msl_m": 2400.0},
             ],
         )
 
@@ -95,7 +100,7 @@ class TestLenticularCloudRenderer(unittest.TestCase):
         self.assertEqual(len(self.fake_xp.loaded_paths), 2)
         self.assertTrue(all("updraft/" in p for p in self.fake_xp.loaded_paths))
         self.assertEqual(len(renderer.instances), 2)
-        # Uses non-CB Stratus layer midpoint (3000 m) instead of default 1500 + 2500 = 4000 m
+        # Uses the highest non-CB layer midpoint (Stratus, 3000 m), not the lower one (2200 m)
         for pos in self.fake_xp.positions.values():
             self.assertAlmostEqual(pos[1], 3000.0)
 
@@ -104,6 +109,144 @@ class TestLenticularCloudRenderer(unittest.TestCase):
         renderer.update(wave_map, weather, settings)
         self.assertEqual(len(renderer.instances), 0)
         self.assertEqual(len(self.fake_xp.destroyed), 2)
+
+
+def _wave_source(source_id, latitude=47.0):
+    return {
+        "source_id": source_id,
+        "state": "active",
+        "render_strength": 1.0,
+        "crest_elevation_msl_m": 1500.0,
+        "latitude": latitude,
+        "longitude": 11.0,
+        "bearing_degrees": 180.0,
+    }
+
+
+def _wave_map(sources):
+    return types.SimpleNamespace(
+        regional_sources=sources,
+        wind_to_bearing_degrees=90.0,
+        lenticular_distances=lambda: (3750.0, 8750.0),
+    )
+
+
+class TestCloudShapeSelection(unittest.TestCase):
+    def setUp(self):
+        self.fake_xp = FakeLenticularXP()
+        patcher = mock.patch("updraft.lenticular_clouds.xp", self.fake_xp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.settings = Settings()
+        self.settings.lenticular_clouds_enabled = True
+
+    def loaded_stems(self):
+        return {
+            Path(path).stem.removeprefix("lenticular_")
+            for path in self.fake_xp.loaded_paths
+        }
+
+    def test_pool_is_original_plus_all_variants(self):
+        self.assertEqual(len(LENTICULAR_CLOUD_NAMES), 11)
+        self.assertEqual(LENTICULAR_CLOUD_NAMES[0], "particle")
+
+    def test_second_cloud_is_dim_copy_of_a_different_shape(self):
+        for seed in range(50):
+            renderer = LenticularCloudRenderer(rng=random.Random(seed))
+            first, second = renderer._shapes_for(1)
+            self.assertIn(first, LENTICULAR_CLOUD_NAMES)
+            self.assertIn(second, LENTICULAR_CLOUD_NAMES)
+            self.assertNotEqual(first, second)
+
+    def test_creates_main_and_dim_asset_of_the_picked_shapes(self):
+        renderer = LenticularCloudRenderer(rng=random.Random(3))
+        first, second = renderer._shapes_for(1)
+
+        renderer.update(_wave_map([_wave_source(1)]), None, self.settings)
+
+        self.assertEqual(
+            self.loaded_stems(),
+            {first, f"{second}_second"},
+        )
+
+    def test_every_shape_gets_picked_eventually(self):
+        seen_first = set()
+        seen_second = set()
+        for seed in range(300):
+            first, second = LenticularCloudRenderer(
+                rng=random.Random(seed)
+            )._shapes_for(1)
+            seen_first.add(first)
+            seen_second.add(second)
+
+        self.assertEqual(seen_first, set(LENTICULAR_CLOUD_NAMES))
+        self.assertEqual(seen_second, set(LENTICULAR_CLOUD_NAMES))
+
+    def test_shapes_stay_while_clouds_exist_and_repick_afterwards(self):
+        renderer = LenticularCloudRenderer(rng=random.Random(5))
+        source = _wave_source(1)
+        wave_map = _wave_map([source])
+
+        renderer.update(wave_map, None, self.settings)
+        picked = renderer.source_shapes[1]
+        renderer.update(wave_map, None, self.settings)
+        self.assertEqual(renderer.source_shapes[1], picked)
+
+        source["render_strength"] = 0.0
+        renderer.update(wave_map, None, self.settings)
+        self.assertEqual(renderer.instances, {})
+        self.assertNotIn(1, renderer.source_shapes)
+
+    def test_sources_pick_independently(self):
+        renderer = LenticularCloudRenderer(rng=random.Random(11))
+        sources = [_wave_source(i, 47.0 + i) for i in range(1, 6)]
+
+        renderer.update(_wave_map(sources), None, self.settings)
+
+        self.assertEqual(len(renderer.instances), 10)
+        self.assertGreater(len(set(renderer.source_shapes.values())), 1)
+
+    def test_assets_load_once_and_are_reused(self):
+        renderer = LenticularCloudRenderer(rng=random.Random(2))
+        sources = [_wave_source(i, 47.0 + i) for i in range(1, 8)]
+
+        renderer.update(_wave_map(sources), None, self.settings)
+
+        self.assertEqual(
+            len(self.fake_xp.loaded_paths),
+            len(set(self.fake_xp.loaded_paths)),
+        )
+
+    def test_missing_asset_falls_back_to_original_cloud(self):
+        real_load = self.fake_xp.loadObject
+        self.fake_xp.loadObject = lambda path: (
+            None
+            if "lenticular_particle" not in path
+            else real_load(path)
+        )
+        renderer = LenticularCloudRenderer(rng=random.Random(4))
+
+        renderer.update(_wave_map([_wave_source(1)]), None, self.settings)
+
+        self.assertEqual(len(renderer.instances), 2)
+        self.assertEqual(
+            {Path(p).name for p in self.fake_xp.loaded_paths if "particle" in p},
+            {"lenticular_particle.obj", "lenticular_particle_second.obj"},
+        )
+
+    def test_failed_asset_is_not_retried_every_update(self):
+        self.fake_xp.loadObject = lambda path: (
+            self.fake_xp.loaded_paths.append(path) or None
+        )
+        renderer = LenticularCloudRenderer(rng=random.Random(4))
+        wave_map = _wave_map([_wave_source(1)])
+
+        renderer.update(wave_map, None, self.settings)
+        count = len(self.fake_xp.loaded_paths)
+        renderer.update(wave_map, None, self.settings)
+
+        self.assertEqual(renderer.instances, {})
+        self.assertEqual(len(self.fake_xp.loaded_paths), count)
 
 
 class TestPythonInterface(unittest.TestCase):

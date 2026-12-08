@@ -20,15 +20,16 @@ The goal is believable, controllable soaring logic while preserving X-Plane base
 ## Layout
 
 - `src/PI_Updraft.py` — XPPython3 plugin entry point (`PythonInterface`), menu/commands, subsystem fault-isolated 0.25 s assessment loop, and per-frame (`-1.0`) force loop.
-- `src/updraft/` — internal plugin modules and lenticular cloud particle assets (`lenticular_particle*.obj/.pss/.png`).
+- `src/updraft/` — internal plugin modules and lenticular cloud particle assets in `clouds/` (`lenticular_*.obj/.pss/.png`).
   - `aircraft_state.py`, `weather_state.py`, `terrain_state.py`, `solar.py` — simulator state sampling.
   - `cloud_radar.py` — X-Plane `RADR` UDP cloud-grid client (`127.0.0.1:49000`).
   - `thermal_map.py` — cloud-marked and terrain/solar procedural thermal placement, drift, and lifecycle.
   - `wave_map.py` — regional terrain ridge detection, steady-wind gating, and lee-wave/rotor geometry.
-  - `lenticular_clouds.py` — X-Plane OBJ instancing for lenticular wave clouds (expects assets under `Resources/plugins/PythonPlugins/updraft/`).
+  - `lenticular_clouds.py` — X-Plane OBJ instancing for lenticular wave clouds; each wave gets a main cloud and a dim companion of a different shape, picked at random from `LENTICULAR_CLOUD_NAMES` (expects assets under `Resources/plugins/PythonPlugins/updraft/clouds/`).
   - `force_backend.py` — additive normal/axial force and roll-moment application (`fnrml_plug_acf`, `faxil_plug_acf`, `L_plug_acf`) with AGL, pause/replay, and climb-rate safety gates.
   - `ui.py` — ImGui diagnostic map and settings/calibration panel.
   - `settings.py`, `settings_store.py`, `constants.py` — configuration, persistence (`Updraft_settings.json`), and tuning constants.
+- `tools/generate_lenticular_variants.py` — generates the `lenticular_<shape>.obj/.pss` cloud variants and their dim `lenticular_<shape>_second` companions; edit the generator, not the output.
 - `assets/particles.af` — Affinity source artwork (not deployed to X-Plane).
 - `tests/` — `unittest` suite covering solar geometry, settings persistence, `RADR` radar parsing, thermal/wave mapping, force safety gates, lenticular rendering, and plugin lifecycle.
 

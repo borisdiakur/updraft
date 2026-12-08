@@ -1,10 +1,12 @@
 """OBJ-instancing renderer for diagnostic lenticular clouds."""
 
 import math
+import random
 
 from XPPython3 import xp
 
 from .constants import (
+    LENTICULAR_CLOUD_NAMES,
     LENTICULAR_CREATE_MIN_SOURCE_STRENGTH,
     LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M,
     LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M,
@@ -12,31 +14,36 @@ from .constants import (
     WAVE_ALTITUDE_TOP_FADE_START_MSL_M,
 )
 
+OBJECT_DIRECTORY = "Resources/plugins/PythonPlugins/updraft/clouds/"
+FALLBACK_SHAPE = "particle"
+
+
+def asset_stem(shape, cloud_index):
+    """File stem of a shape's main cloud (1) or its dim companion (2)."""
+    return shape if cloud_index == 1 else f"{shape}_second"
+
 
 class LenticularCloudRenderer:
-    PRIMARY_OBJECT_PATH = (
-        "Resources/plugins/PythonPlugins/updraft/"
-        "lenticular_particle.obj"
-    )
-    SECONDARY_OBJECT_PATH = (
-        "Resources/plugins/PythonPlugins/updraft/"
-        "lenticular_particle_second.obj"
-    )
+    """Shows two clouds per wave: a main one and a small, dim one.
 
-    def __init__(self):
-        self.primary_object_ref = None
-        self.secondary_object_ref = None
+    Each wave source gets its own pair, picked at random from
+    LENTICULAR_CLOUD_NAMES: two different shapes, the first as a main
+    cloud and the second as its dim companion. The pick is made when the
+    source first gets its clouds and kept until they are removed.
+    """
+
+    def __init__(self, rng=None):
+        self.rng = rng if rng is not None else random.Random()
+        self.object_refs = {}
+        self.failed_assets = set()
+        self.source_shapes = {}
         self.instances = {}
-        self.load_attempted = False
         self.message = "Lenticular cloud renderer not loaded."
 
     def update(self, wave_map, weather, settings):
         if not settings.lenticular_clouds_enabled:
             self.clear()
             self.message = "Lenticular clouds disabled."
-            return
-
-        if not self._load_objects():
             return
 
         eligible_sources = self._eligible_sources(wave_map)
@@ -71,17 +78,9 @@ class LenticularCloudRenderer:
                 weather,
             )
 
-            for cloud_index, distance_m, obj_ref in (
-                (
-                    1,
-                    first_distance_m,
-                    self.primary_object_ref,
-                ),
-                (
-                    2,
-                    second_distance_m,
-                    self.secondary_object_ref,
-                ),
+            for cloud_index, distance_m in (
+                (1, first_distance_m),
+                (2, second_distance_m),
             ):
                 key = (source_id, cloud_index)
                 instance = self.instances.get(key)
@@ -93,7 +92,10 @@ class LenticularCloudRenderer:
                     ):
                         continue
 
-                    instance = xp.createInstance(obj_ref)
+                    instance = self._create_instance(
+                        source_id,
+                        cloud_index,
+                    )
                     if instance is None:
                         continue
 
@@ -136,6 +138,12 @@ class LenticularCloudRenderer:
             xp.destroyInstance(self.instances[key])
             del self.instances[key]
 
+            if not any(
+                existing_id == source_id
+                for existing_id, _ in self.instances
+            ):
+                self.source_shapes.pop(source_id, None)
+
         if self.instances:
             self.message = (
                 f"Lenticular clouds active: {len(self.instances)} clouds "
@@ -151,6 +159,62 @@ class LenticularCloudRenderer:
             xp.destroyInstance(instance)
 
         self.instances.clear()
+        self.source_shapes.clear()
+
+    def _shapes_for(self, source_id):
+        """The source's two shapes, picked on first use.
+
+        The second cloud never has the same shape as the first.
+        """
+        shapes = self.source_shapes.get(source_id)
+
+        if shapes is None:
+            first = self.rng.choice(LENTICULAR_CLOUD_NAMES)
+            second = self.rng.choice(
+                [
+                    name
+                    for name in LENTICULAR_CLOUD_NAMES
+                    if name != first
+                ]
+            )
+            shapes = (first, second)
+            self.source_shapes[source_id] = shapes
+
+        return shapes
+
+    def _create_instance(self, source_id, cloud_index):
+        shape = self._shapes_for(source_id)[cloud_index - 1]
+        object_ref = self._object_ref(asset_stem(shape, cloud_index))
+
+        if object_ref is None:
+            object_ref = self._object_ref(
+                asset_stem(FALLBACK_SHAPE, cloud_index)
+            )
+
+        if object_ref is None:
+            return None
+
+        return xp.createInstance(object_ref)
+
+    def _object_ref(self, stem):
+        """Load an OBJ once; a file that fails to load is not retried."""
+        if stem in self.object_refs:
+            return self.object_refs[stem]
+
+        if stem in self.failed_assets:
+            return None
+
+        path = f"{OBJECT_DIRECTORY}lenticular_{stem}.obj"
+        object_ref = xp.loadObject(path)
+
+        if object_ref is None:
+            self.failed_assets.add(stem)
+            self.message = f"Lenticular OBJ load failed: {path}"
+            print(f"[Updraft] {self.message}")
+            return None
+
+        self.object_refs[stem] = object_ref
+        return object_ref
 
     def _eligible_sources(self, wave_map):
         """Return sources whose persistent visual envelope is non-zero.
@@ -171,10 +235,12 @@ class LenticularCloudRenderer:
         ]
 
     def _cloud_altitude(self, crest_elevation_msl_m, weather):
-        """Place the cloud in the lowest suitable weather cloud layer.
+        """Place the cloud in the highest suitable weather cloud layer.
 
         Lenticulars form in the moist layer, not at a fixed height above
-        the ridge. Without a suitable layer, use a default height.
+        the ridge. Using the top layer keeps every wave's clouds at one
+        height instead of splitting them over several cloud bases.
+        Without a suitable layer, use a default height.
         """
         minimum = (
             crest_elevation_msl_m
@@ -193,7 +259,7 @@ class LenticularCloudRenderer:
                     layers.append(middle)
 
         if layers:
-            return min(layers)
+            return max(layers)
 
         return (
             crest_elevation_msl_m
@@ -209,44 +275,6 @@ class LenticularCloudRenderer:
             ),
             None,
         )
-
-    def _load_objects(self):
-        if (
-            self.primary_object_ref is not None
-            and self.secondary_object_ref is not None
-        ):
-            return True
-
-        if self.load_attempted:
-            return False
-
-        self.load_attempted = True
-
-        self.primary_object_ref = xp.loadObject(
-            self.PRIMARY_OBJECT_PATH
-        )
-        if self.primary_object_ref is None:
-            self.message = (
-                "Primary lenticular OBJ load failed: "
-                f"{self.PRIMARY_OBJECT_PATH}"
-            )
-            print(f"[Updraft] {self.message}")
-            return False
-
-        self.secondary_object_ref = xp.loadObject(
-            self.SECONDARY_OBJECT_PATH
-        )
-        if self.secondary_object_ref is None:
-            self.message = (
-                "Second lenticular OBJ load failed: "
-                f"{self.SECONDARY_OBJECT_PATH}"
-            )
-            print(f"[Updraft] {self.message}")
-            return False
-
-        self.message = "Lenticular cloud OBJ assets loaded."
-        print(f"[Updraft] {self.message}")
-        return True
 
     def _position_cloud(
         self,
