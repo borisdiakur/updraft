@@ -9,7 +9,7 @@ from .constants import (
     WAVE_ZONE_CORE_ALONG_FRACTION,
     WAVE_ZONE_CORE_CROSS_FRACTION,
 )
-from .thermal_map import core_lift_factor
+from .thermal_map import core_lift_factor, thermal_intensity
 
 
 class ForceBackend:
@@ -594,33 +594,7 @@ class ForceBackend:
         )
 
     def base_intensity(self, candidate):
-        height = candidate.get("thermal_height_agl_m")
-        maximum = candidate.get("max_height_agl_m")
-
-        if height is None or maximum is None or height >= maximum:
-            return 0.0
-
-        fade_start = maximum * 0.85
-        vertical_factor = (
-            1.0
-            if height <= fade_start
-            else 1.0
-            - self.smoothstep(
-                (height - fade_start) / (maximum - fade_start)
-            )
-        )
-        placement_quality = max(
-            0.0,
-            float(candidate.get("placement_quality", 1.0)),
-        )
-
-        return (
-            candidate.get("lifecycle_factor", 0.0)
-            * vertical_factor
-            * candidate.get("in_cloud_lift_factor", 1.0)
-            * candidate.get("environment_factor", 1.0)
-            * placement_quality
-        )
+        return thermal_intensity(candidate)
 
     def core_factor(self, distance, radius, edge_fade_start_m):
         return core_lift_factor(distance, radius, edge_fade_start_m)

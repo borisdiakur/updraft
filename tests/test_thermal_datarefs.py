@@ -15,6 +15,7 @@ if "XPPython3" not in sys.modules:
 
 from test_thermal_map import StubRadar, StubTerrain, make_weather
 from updraft import thermal_datarefs
+from updraft.force_backend import ForceBackend
 from updraft.settings import Settings
 from updraft.thermal_datarefs import (
     FLOAT_ARRAYS,
@@ -146,6 +147,46 @@ class TestThermalDatarefs(unittest.TestCase):
         )
         self.assertEqual(self.read("core_radius_m")[0], candidate["base_core_radius_m"])
         self.assertGreater(self.read("core_radius_top_m")[0], self.read("core_radius_m")[0])
+
+    def test_core_lift_is_the_air_speed_at_the_core_centre(self):
+        tmap, weather, settings = cloud_thermal_map()
+        tmap.candidates = [min(tmap.candidates, key=lambda c: c["distance_m"])]
+        candidate = tmap.candidates[0]
+        self.assertEqual(candidate["status"], "Eligible")
+
+        self.datarefs.publish(tmap, weather, settings)
+        published = self.read("core_lift_mps")[0]
+
+        self.assertGreater(published, 0.0)
+        self.assertLessEqual(published, settings.thermal_strength_mps * 2.5)
+
+        # Same figure the force backend applies in the middle of the core.
+        centred = dict(candidate, distance_m=0.0)
+        backend = ForceBackend()
+        effect = backend.find_effect(
+            types.SimpleNamespace(
+                roll_degrees=0.0,
+                true_heading_degrees=0.0,
+                true_airspeed_mps=25.0,
+            ),
+            types.SimpleNamespace(candidates=[centred]),
+            settings,
+        )
+        self.assertAlmostEqual(published, effect["strength_mps"], places=6)
+
+        # It follows the strength setting.
+        settings.thermal_strength_mps *= 2.0
+        self.datarefs.publish(tmap, weather, settings)
+        self.assertAlmostEqual(self.read("core_lift_mps")[0], 2.0 * published)
+
+    def test_core_lift_is_zero_for_a_rejected_thermal(self):
+        tmap, weather, settings = cloud_thermal_map()
+        tmap.candidates = [min(tmap.candidates, key=lambda c: c["distance_m"])]
+        tmap.candidates[0]["status"] = "Rejected: overcast sky"
+
+        self.datarefs.publish(tmap, weather, settings)
+
+        self.assertEqual(self.read("core_lift_mps"), [0.0] * MAX_THERMALS)
 
     def test_ids_are_stable_unique_positive_and_follow_the_thermal(self):
         tmap, weather, settings = cloud_thermal_map()

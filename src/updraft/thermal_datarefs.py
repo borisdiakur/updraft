@@ -15,9 +15,15 @@ by its `id`, not by its slot.
     updraft/thermals/core_radius_m               float[8] radius at the ground
     updraft/thermals/core_radius_top_m           float[8] radius at top_agl_m
     updraft/thermals/strength                    float[8] 0..1, 0 = no lift now
+    updraft/thermals/core_lift_mps               float[8] see below
     updraft/thermals/drift_e_m                   float[8] eastward drift at top
     updraft/thermals/drift_n_m                   float[8] northward drift at top
     updraft/thermals/drift_full_height_agl_m     float[8] see below
+
+core_lift_mps is the speed of the rising air at the centre of the core, at
+the user aircraft's current height, as the glider feels it. It is the air's
+speed, before the glider's own sink, so it is not the glider's vario. It
+follows the user's thermal strength setting and is 0 whenever strength is.
 
 The thermal leans downwind. At height h above ground its centre is the
 ground position plus (drift_e_m, drift_n_m) * min(1, h /
@@ -28,11 +34,14 @@ import hashlib
 
 from XPPython3 import xp
 
+from .thermal_map import thermal_intensity
+
 DATAREF_PREFIX = "updraft/thermals/"
 CONTRACT_VERSION = 1
 MAX_THERMALS = 8
 
 FLOAT_ARRAYS = (
+    "core_lift_mps",
     "lat",
     "lon",
     "ground_msl_m",
@@ -113,8 +122,13 @@ class ThermalDatarefs:
         for slot, candidate in enumerate(candidates):
             profile = thermal_map.soaring_profile(candidate, weather)
             strength = 0.0
+            core_lift_mps = 0.0
 
             if candidate.get("status") == "Eligible":
+                core_lift_mps = (
+                    settings.thermal_strength_mps
+                    * thermal_intensity(candidate)
+                )
                 strength = max(
                     0.0,
                     min(
@@ -134,6 +148,7 @@ class ThermalDatarefs:
                 "core_radius_top_m"
             ]
             floats["strength"][slot] = strength
+            floats["core_lift_mps"][slot] = core_lift_mps
             floats["drift_e_m"][slot] = profile["drift_east_m"]
             floats["drift_n_m"][slot] = profile["drift_north_m"]
             floats["drift_full_height_agl_m"][slot] = profile[

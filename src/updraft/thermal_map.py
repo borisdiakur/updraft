@@ -81,6 +81,36 @@ from .constants import (
 )
 
 
+def thermal_intensity(candidate):
+    """Share of the thermal strength setting felt at the core centre.
+
+    Combines the thermal's life cycle, weather, placement quality, the
+    fade near its top and the lift boost inside a cloud. The force
+    backend and the published core lift both use it.
+    """
+    height = candidate.get("thermal_height_agl_m")
+    maximum = candidate.get("max_height_agl_m")
+
+    if height is None or maximum is None or height >= maximum:
+        return 0.0
+
+    fade_start = maximum * 0.85
+    fade = min(1.0, max(0.0, (height - fade_start) / (maximum - fade_start)))
+    vertical_factor = 1.0 - fade * fade * (3.0 - 2.0 * fade)
+    placement_quality = max(
+        0.0,
+        float(candidate.get("placement_quality", 1.0)),
+    )
+
+    return (
+        candidate.get("lifecycle_factor", 0.0)
+        * vertical_factor
+        * candidate.get("in_cloud_lift_factor", 1.0)
+        * candidate.get("environment_factor", 1.0)
+        * placement_quality
+    )
+
+
 def core_lift_factor(distance_m, core_radius_m, edge_fade_start_m):
     """Fraction of core lift felt at this distance from the core centre.
 
