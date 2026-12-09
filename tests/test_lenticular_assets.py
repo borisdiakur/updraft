@@ -149,8 +149,8 @@ def emitter_boxes(name, layer_name):
     ]
 
 
-def connected_parts(boxes, tolerance_m=50.0):
-    """Number of groups of boxes that touch or overlap each other."""
+def grouped_parts(boxes, tolerance_m=50.0):
+    """Groups of boxes that touch or overlap each other."""
     parent = list(range(len(boxes)))
 
     def find(index):
@@ -170,7 +170,34 @@ def connected_parts(boxes, tolerance_m=50.0):
             ):
                 parent[find(first)] = find(second)
 
-    return len({find(index) for index in range(len(boxes))})
+    groups = {}
+    for index, box in enumerate(boxes):
+        groups.setdefault(find(index), []).append(box)
+    return list(groups.values())
+
+
+def connected_parts(boxes, tolerance_m=50.0):
+    """Number of groups of boxes that touch or overlap each other."""
+    return len(grouped_parts(boxes, tolerance_m))
+
+
+def footprint_moments(boxes):
+    """Return (axis_degrees_from_z, var_u, var_v) for a list of boxes."""
+    import math
+
+    weight = sum(4 * hu * hv for _, _, hu, hv in boxes)
+    mean_u = sum(4 * hu * hv * cu for cu, _, hu, hv in boxes) / weight
+    mean_v = sum(4 * hu * hv * cv for _, cv, hu, hv in boxes) / weight
+    var_u = var_v = cov = 0.0
+
+    for cu, cv, hu, hv in boxes:
+        w = 4 * hu * hv
+        var_u += w * ((cu - mean_u) ** 2 + hu * hu / 3)
+        var_v += w * ((cv - mean_v) ** 2 + hv * hv / 3)
+        cov += w * (cu - mean_u) * (cv - mean_v)
+
+    axis = abs(math.degrees(0.5 * math.atan2(2 * cov, var_v - var_u)))
+    return axis, var_u, var_v
 
 
 def level_density(emitters, names, overlapping=False):
@@ -247,29 +274,36 @@ class TestLenticularAssets(unittest.TestCase):
             3,
         )
 
-    def test_clouds_are_round_and_lie_along_the_ridge(self):
-        import math
-
+    def test_clouds_and_parts_lie_along_the_ridge(self):
         for name in LENTICULAR_VARIANT_NAMES:
-            _, _, emitters = generator.build_variant(name)
-            base = [e for e in emitters if e[1] is emitters[0][1]]
-            weight = sum(4 * e[4] * e[5] for e in base)
-            mean_u = sum(4 * e[4] * e[5] * e[2] for e in base) / weight
-            mean_v = sum(4 * e[4] * e[5] * e[3] for e in base) / weight
-            var_u = var_v = cov = 0.0
+            for suffix in ("", "_second"):
+                boxes = [
+                    (cu, cv, hu, hv)
+                    for _, layer, cu, cv, hu, hv in build(f"{name}{suffix}")[2]
+                    if layer["name"] == "base"
+                ]
+                axis, var_u, var_v = footprint_moments(boxes)
+                self.assertLess(axis, 30.0, f"{name}{suffix}")
+                self.assertGreaterEqual(var_v, var_u, f"{name}{suffix}")
 
-            for _, _, cu, cv, hu, hv in base:
-                w = 4 * hu * hv
-                var_u += w * ((cu - mean_u) ** 2 + hu * hu / 3)
-                var_v += w * ((cv - mean_v) ** 2 + hv * hv / 3)
-                cov += w * (cu - mean_u) * (cv - mean_v)
+                if name == "satellite":
+                    continue
 
-            axis = abs(math.degrees(0.5 * math.atan2(2 * cov, var_v - var_u)))
-            self.assertLess(axis, 20.0, name)
-            self.assertGreaterEqual(var_v, var_u * 0.9, name)
-            self.assertLess(
-                math.sqrt(max(var_u, var_v) / min(var_u, var_v)), 1.7, name
-            )
+                for part_index, part_boxes in enumerate(grouped_parts(boxes)):
+                    part_axis, part_var_u, part_var_v = footprint_moments(
+                        part_boxes
+                    )
+                    self.assertGreaterEqual(
+                        part_var_v,
+                        part_var_u * 0.95,
+                        f"{name}{suffix} part {part_index}",
+                    )
+                    if part_var_v > part_var_u * 1.25:
+                        self.assertLess(
+                            part_axis,
+                            20.0,
+                            f"{name}{suffix} part {part_index}",
+                        )
 
     def test_every_variant_has_a_distinct_footprint(self):
         footprints = {

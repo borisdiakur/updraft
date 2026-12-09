@@ -19,32 +19,34 @@ ATTR_LOD 0 12000
 
 ANIM_begin
 
-EMITTER lenticular_base_00 -880.3 -64.9 186.4 0.0 0.0 0.0 0
-EMITTER lenticular_base_01 -480.3 -64.9 -26.1 0.0 0.0 0.0 0
-EMITTER lenticular_base_02 -480.3 -64.9 348.9 0.0 0.0 0.0 0
-EMITTER lenticular_base_03 -80.3 -64.9 61.4 0.0 0.0 0.0 0
-EMITTER lenticular_base_04 -80.3 -64.9 511.4 0.0 0.0 0.0 0
-EMITTER lenticular_base_05 319.7 -64.9 -38.6 0.0 0.0 0.0 0
-EMITTER lenticular_base_06 319.7 -64.9 311.4 0.0 0.0 0.0 0
-EMITTER lenticular_base_07 -328.6 -64.9 -701.7 0.0 0.0 0.0 0
-EMITTER lenticular_base_08 71.4 -64.9 -701.7 0.0 0.0 0.0 0
-EMITTER lenticular_base_09 471.4 -64.9 -701.7 0.0 0.0 0.0 0
-EMITTER lenticular_base_10 369.5 -64.9 898.2 0.0 0.0 0.0 0
-EMITTER lenticular_body_00 -480.3 -33.0 -1.1 0.0 0.0 0.0 0
-EMITTER lenticular_body_01 -480.3 -33.0 323.9 0.0 0.0 0.0 0
-EMITTER lenticular_body_02 -80.3 -33.0 86.4 0.0 0.0 0.0 0
-EMITTER lenticular_body_03 -80.3 -33.0 486.4 0.0 0.0 0.0 0
-EMITTER lenticular_body_04 319.7 -33.0 -51.1 0.0 0.0 0.0 0
-EMITTER lenticular_body_05 319.7 -33.0 273.9 0.0 0.0 0.0 0
-EMITTER lenticular_body_06 -328.6 -33.0 -701.7 0.0 0.0 0.0 0
-EMITTER lenticular_body_07 71.4 -33.0 -701.7 0.0 0.0 0.0 0
-EMITTER lenticular_body_08 471.4 -33.0 -701.7 0.0 0.0 0.0 0
-EMITTER lenticular_body_09 369.5 -33.0 898.2 0.0 0.0 0.0 0
-EMITTER lenticular_crown_00 -480.3 -4.1 161.4 0.0 0.0 0.0 0
-EMITTER lenticular_crown_01 -80.3 -4.1 236.4 0.0 0.0 0.0 0
-EMITTER lenticular_crown_02 319.7 -4.1 111.4 0.0 0.0 0.0 0
-EMITTER lenticular_crown_03 71.4 -4.1 -701.7 0.0 0.0 0.0 0
-EMITTER lenticular_core_00 -80.3 -30.3 236.4 0.0 0.0 0.0 0
-EMITTER lenticular_core_01 71.4 -30.3 -701.7 0.0 0.0 0.0 0
+EMITTER lenticular_base_00 -530.4 -64.9 -120.6 0.0 0.0 0.0 0
+EMITTER lenticular_base_01 -530.4 -64.9 229.4 0.0 0.0 0.0 0
+EMITTER lenticular_base_02 -530.4 -64.9 579.4 0.0 0.0 0.0 0
+EMITTER lenticular_base_03 -130.4 -64.9 -328.9 0.0 0.0 0.0 0
+EMITTER lenticular_base_04 -130.4 -64.9 104.4 0.0 0.0 0.0 0
+EMITTER lenticular_base_05 -130.4 -64.9 537.7 0.0 0.0 0.0 0
+EMITTER lenticular_base_06 269.6 -64.9 129.4 0.0 0.0 0.0 0
+EMITTER lenticular_base_07 269.6 -64.9 479.4 0.0 0.0 0.0 0
+EMITTER lenticular_base_08 502.1 -64.9 -1070.6 0.0 0.0 0.0 0
+EMITTER lenticular_base_09 502.1 -64.9 -720.6 0.0 0.0 0.0 0
+EMITTER lenticular_base_10 -570.4 -64.9 1249.4 0.0 0.0 0.0 0
+EMITTER lenticular_body_00 -530.4 -33.0 4.4 0.0 0.0 0.0 0
+EMITTER lenticular_body_01 -530.4 -33.0 504.4 0.0 0.0 0.0 0
+EMITTER lenticular_body_02 -130.4 -33.0 -287.3 0.0 0.0 0.0 0
+EMITTER lenticular_body_03 -130.4 -33.0 129.4 0.0 0.0 0.0 0
+EMITTER lenticular_body_04 -130.4 -33.0 546.1 0.0 0.0 0.0 0
+EMITTER lenticular_body_05 269.6 -33.0 166.9 0.0 0.0 0.0 0
+EMITTER lenticular_body_06 269.6 -33.0 491.9 0.0 0.0 0.0 0
+EMITTER lenticular_body_07 502.1 -33.0 -1070.6 0.0 0.0 0.0 0
+EMITTER lenticular_body_08 502.1 -33.0 -720.6 0.0 0.0 0.0 0
+EMITTER lenticular_body_09 -570.4 -33.0 1249.4 0.0 0.0 0.0 0
+EMITTER lenticular_crown_00 -130.4 -4.1 -58.1 0.0 0.0 0.0 0
+EMITTER lenticular_crown_01 -130.4 -4.1 316.9 0.0 0.0 0.0 0
+EMITTER lenticular_crown_02 502.1 -4.1 -895.6 0.0 0.0 0.0 0
+EMITTER lenticular_crown_03 -570.4 -4.1 1249.4 0.0 0.0 0.0 0
+EMITTER lenticular_core_00 -130.4 -30.3 4.4 0.0 0.0 0.0 0
+EMITTER lenticular_core_01 -130.4 -30.3 304.4 0.0 0.0 0.0 0
+EMITTER lenticular_core_02 502.1 -30.3 -895.6 0.0 0.0 0.0 0
+EMITTER lenticular_core_03 -570.4 -30.3 1249.4 0.0 0.0 0.0 0
 
 ANIM_end

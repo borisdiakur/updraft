@@ -314,6 +314,8 @@ class PythonInterface:
             self.wave_map,
             self.weather_state,
             self.settings,
+            self.aircraft_state,
+            self.control_panel.render_cloud_stack,
         )
 
         return AIRCRAFT_UPDATE_INTERVAL_SECONDS
@@ -352,6 +354,7 @@ class PythonInterface:
             self.reset_settings,
             self.save_current_settings,
             self.load_settings,
+            self.lenticular_cloud_renderer,
         )
 
     def get_effect_status(self):

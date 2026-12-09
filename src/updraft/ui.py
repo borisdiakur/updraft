@@ -6,6 +6,7 @@ from .constants import (
     CLOUD_RADAR_ASSUMED_SPACING_M,
     CLOUD_RADAR_MAX_DRAW_SPACING_M,
     CLOUD_RADAR_MIN_DRAW_SPACING_M,
+    LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
 )
 from .settings import Settings
 
@@ -34,6 +35,7 @@ class ControlPanel:
 
     def __init__(self):
         self.show_calibration = False
+        self.render_cloud_stack = False
         self.cloud_overlay_detail = "Cloud overlay: not drawn yet."
 
     def draw(
@@ -50,6 +52,7 @@ class ControlPanel:
         on_reset_settings,
         on_save_settings,
         on_load_settings,
+        lenticular_cloud_renderer=None,
     ):
         heading = float(
             getattr(aircraft_state, "true_heading_degrees", 0.0)
@@ -82,6 +85,7 @@ class ControlPanel:
                 thermal_map,
                 wave_map,
                 force_backend,
+                lenticular_cloud_renderer,
             )
 
     def draw_settings(
@@ -237,7 +241,13 @@ class ControlPanel:
                 f"{layer.get('coverage_percent', 0.0):.0f}%, {extent}"
             )
 
-    def draw_debug(self, thermal_map, wave_map, force_backend):
+    def draw_debug(
+        self,
+        thermal_map,
+        wave_map,
+        force_backend,
+        lenticular_cloud_renderer=None,
+    ):
         colour = (
             (.45, .90, .55, 1.0)
             if force_backend.available
@@ -300,6 +310,31 @@ class ControlPanel:
                 )
             )
         imgui.text_disabled(thermal_map.message)
+        imgui.separator()
+        _, self.render_cloud_stack = imgui.checkbox(
+            "Render cloud stack for visual inspection",
+            self.render_cloud_stack,
+        )
+        if self.render_cloud_stack and lenticular_cloud_renderer is not None:
+            imgui.text_disabled(lenticular_cloud_renderer.message)
+            for filename, altitude_msl_m in lenticular_cloud_renderer.stack_layout:
+                imgui.text_disabled(
+                    f"  {filename} — {altitude_msl_m:.0f} m MSL"
+                )
+            secondary_layout = getattr(
+                lenticular_cloud_renderer,
+                "secondary_stack_layout",
+                (),
+            )
+            if secondary_layout:
+                imgui.text_disabled(
+                    f"Secondary stack "
+                    f"(+{LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M:.0f} m E):"
+                )
+                for filename, altitude_msl_m in secondary_layout:
+                    imgui.text_disabled(
+                        f"  {filename} — {altitude_msl_m:.0f} m MSL"
+                    )
 
     def draw_calibration(self, settings):
         _, settings.force_per_mps_n = imgui.slider_float(

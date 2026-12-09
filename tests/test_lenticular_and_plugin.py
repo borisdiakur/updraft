@@ -27,9 +27,17 @@ from src.updraft import weather_state as src_weather_state
 from updraft.constants import (
     LENTICULAR_CREATE_MIN_SOURCE_STRENGTH,
     LENTICULAR_CLOUD_NAMES,
+    LENTICULAR_INSPECTION_ALTITUDE_STEP_M,
+    LENTICULAR_INSPECTION_BASE_OFFSET_M,
+    LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
 )
-from updraft.lenticular_clouds import LenticularCloudRenderer
+from updraft.lenticular_clouds import (
+    LenticularCloudRenderer,
+    primary_cloud_filenames,
+    secondary_cloud_filenames,
+)
 from updraft.settings import Settings
+from updraft.ui import ControlPanel
 
 
 class FakeLenticularXP:
@@ -247,6 +255,207 @@ class TestCloudShapeSelection(unittest.TestCase):
 
         self.assertEqual(renderer.instances, {})
         self.assertEqual(len(self.fake_xp.loaded_paths), count)
+
+
+class TestCloudInspectionStack(unittest.TestCase):
+    def setUp(self):
+        self.fake_xp = FakeLenticularXP()
+        patcher = mock.patch("updraft.lenticular_clouds.xp", self.fake_xp)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.settings = Settings()
+
+    def test_cloud_filename_helpers_split_primary_and_secondary(self):
+        primary = primary_cloud_filenames()
+        secondary = secondary_cloud_filenames()
+        self.assertEqual(len(primary), len(LENTICULAR_CLOUD_NAMES))
+        self.assertEqual(len(secondary), len(LENTICULAR_CLOUD_NAMES))
+        self.assertTrue(all(name.endswith(".obj") for name in primary + secondary))
+        self.assertTrue(all("_second" not in name for name in primary))
+        self.assertTrue(all("_second" in name for name in secondary))
+        self.assertEqual(
+            {Path(name).stem.removeprefix("lenticular_") for name in primary},
+            set(LENTICULAR_CLOUD_NAMES),
+        )
+        self.assertEqual(
+            {
+                Path(name).stem.removeprefix("lenticular_").removesuffix("_second")
+                for name in secondary
+            },
+            set(LENTICULAR_CLOUD_NAMES),
+        )
+
+    def test_renders_primary_and_secondary_stacks_at_fixed_spaced_altitudes(self):
+        renderer = LenticularCloudRenderer(rng=random.Random(1))
+        self.settings.lenticular_clouds_enabled = False
+        aircraft = types.SimpleNamespace(
+            latitude=47.25,
+            longitude=11.35,
+            altitude_msl_m=1500.0,
+            datarefs_ok=True,
+        )
+        wave_map = _wave_map([])
+
+        renderer.update(
+            wave_map,
+            None,
+            self.settings,
+            aircraft_state=aircraft,
+            render_cloud_stack=True,
+        )
+
+        primary = primary_cloud_filenames()
+        secondary = secondary_cloud_filenames()
+        self.assertEqual(
+            len(renderer.stack_instances),
+            len(primary) + len(secondary),
+        )
+
+        primary_positions = [
+            self.fake_xp.positions[renderer.stack_instances[name]]
+            for name in primary
+        ]
+        secondary_positions = [
+            self.fake_xp.positions[renderer.stack_instances[name]]
+            for name in secondary
+        ]
+
+        primary_altitudes = sorted(pos[1] for pos in primary_positions)
+        secondary_altitudes = sorted(pos[1] for pos in secondary_positions)
+        self.assertEqual(primary_altitudes, secondary_altitudes)
+        self.assertAlmostEqual(
+            primary_altitudes[0],
+            1500.0 + LENTICULAR_INSPECTION_BASE_OFFSET_M,
+        )
+        for lower, upper in zip(primary_altitudes, primary_altitudes[1:]):
+            self.assertAlmostEqual(
+                upper - lower,
+                LENTICULAR_INSPECTION_ALTITUDE_STEP_M,
+            )
+
+        # Primary stack sits above initial aircraft position; secondary stack sits east with separation
+        for pos in primary_positions:
+            self.assertAlmostEqual(pos[0], 11.35 * 100.0)
+            self.assertAlmostEqual(pos[2], 47.25 * 100.0)
+
+        expected_secondary_lat, expected_secondary_lon = (
+            renderer._offset_location(
+                47.25,
+                11.35,
+                LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
+                0.0,
+            )
+        )
+        for pos in secondary_positions:
+            self.assertAlmostEqual(pos[0], expected_secondary_lon * 100.0)
+            self.assertAlmostEqual(pos[2], expected_secondary_lat * 100.0)
+            self.assertGreater(pos[0], 11.35 * 100.0)
+
+        # Climbing the aircraft does not push either stack's altitudes away
+        aircraft.altitude_msl_m = 2500.0
+        aircraft.latitude = 48.0
+        renderer.update(
+            wave_map,
+            None,
+            self.settings,
+            aircraft_state=aircraft,
+            render_cloud_stack=True,
+        )
+        new_altitudes = sorted(
+            self.fake_xp.positions[renderer.stack_instances[name]][1]
+            for name in primary
+        )
+        self.assertEqual(new_altitudes, primary_altitudes)
+
+    def test_toggling_stack_replaces_and_restores_wave_clouds(self):
+        renderer = LenticularCloudRenderer(rng=random.Random(2))
+        self.settings.lenticular_clouds_enabled = True
+        wave_map = _wave_map([_wave_source(1)])
+        aircraft = types.SimpleNamespace(
+            latitude=47.0,
+            longitude=11.0,
+            altitude_msl_m=1000.0,
+            datarefs_ok=True,
+        )
+
+        renderer.update(
+            wave_map,
+            None,
+            self.settings,
+            aircraft_state=aircraft,
+            render_cloud_stack=False,
+        )
+        self.assertEqual(len(renderer.instances), 2)
+        self.assertEqual(len(renderer.stack_instances), 0)
+
+        renderer.update(
+            wave_map,
+            None,
+            self.settings,
+            aircraft_state=aircraft,
+            render_cloud_stack=True,
+        )
+        self.assertEqual(len(renderer.instances), 0)
+        self.assertEqual(
+            len(renderer.stack_instances),
+            len(primary_cloud_filenames()) + len(secondary_cloud_filenames()),
+        )
+
+        renderer.update(
+            wave_map,
+            None,
+            self.settings,
+            aircraft_state=aircraft,
+            render_cloud_stack=False,
+        )
+        self.assertEqual(len(renderer.stack_instances), 0)
+        self.assertEqual(len(renderer.instances), 2)
+
+    def test_debug_ui_checkbox_label_and_toggle(self):
+        panel = ControlPanel()
+        self.assertFalse(panel.render_cloud_stack)
+
+        fake_imgui = mock.MagicMock()
+        fake_imgui.checkbox.return_value = (True, True)
+        thermal_map = types.SimpleNamespace(candidates=[], message="ok")
+        wave_map = types.SimpleNamespace(
+            altitude_factor=1.0,
+            wind_to_bearing_degrees=None,
+            wind_sample_label="",
+            wind_speed_mps=0.0,
+            regional_sources=[],
+            status="idle",
+            message="ok",
+        )
+        force_backend = types.SimpleNamespace(
+            available=True,
+            message="ok",
+            last_normal_force_n=0.0,
+            last_axial_force_n=0.0,
+            last_roll_moment_nm=0.0,
+            active_candidate_key=None,
+            last_wave_normal_force_n=0.0,
+            last_wave_axial_force_n=0.0,
+            wave_active_zone_kind="None",
+        )
+        renderer = types.SimpleNamespace(
+            message="Cloud inspection stack active: 11 primary variants.",
+            stack_layout=[("lenticular_chain.obj", 1600.0)],
+        )
+
+        with mock.patch("updraft.ui.imgui", fake_imgui):
+            panel.draw_debug(
+                thermal_map,
+                wave_map,
+                force_backend,
+                renderer,
+            )
+
+        fake_imgui.checkbox.assert_called_once_with(
+            "Render cloud stack for visual inspection",
+            False,
+        )
+        self.assertTrue(panel.render_cloud_stack)
 
 
 class TestPythonInterface(unittest.TestCase):

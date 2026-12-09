@@ -45,9 +45,6 @@ SCAN_HALF_EXTENT_M = 3200.0
 MIN_EMIT_RATE = 0.1
 PARTICLE_HEADROOM = 1.3
 
-# Clouds are rounded off to at most this long-to-short ratio.
-MAX_ELONGATION = 1.35
-
 # Core puffs are sized for a part of about this area. Smaller parts get
 # proportionally smaller core puffs, down to the minimum factor.
 CORE_FULL_SIZE_AREA_M2 = 3.0e6
@@ -241,8 +238,8 @@ SHAPES = {
         "parts": (
             (
                 _wobbly(
-                    1250.0,
-                    1450.0,
+                    1150.0,
+                    1500.0,
                     (
                         (2, 0.10, 0.4),
                         (3, 0.16, 1.7),
@@ -260,18 +257,18 @@ SHAPES = {
         "parts": (
             (
                 _wobbly(560.0, 1050.0, ((3, 0.12, 0.5), (5, 0.07, 1.4))),
-                -350.0,
-                -2450.0,
+                -300.0,
+                -2150.0,
             ),
             (
                 _wobbly(700.0, 1250.0, ((2, 0.09, 1.0), (4, 0.08, 2.1))),
-                250.0,
+                200.0,
                 0.0,
             ),
             (
                 _wobbly(430.0, 800.0, ((3, 0.14, 2.3), (6, 0.06, 0.2))),
                 -150.0,
-                2250.0,
+                2050.0,
             ),
         ),
     },
@@ -282,8 +279,8 @@ SHAPES = {
                 _union(
                     _ellipse(0.0, -600.0, 900.0, 1000.0),
                     _ellipse(500.0, 500.0, 620.0, 650.0),
-                    _ellipse(1000.0, 1250.0, 430.0, 520.0),
-                    _ellipse(1500.0, 1900.0, 280.0, 380.0),
+                    _ellipse(1000.0, 1250.0, 480.0, 560.0),
+                    _ellipse(1450.0, 1850.0, 360.0, 440.0),
                 ),
                 None,
                 None,
@@ -302,16 +299,16 @@ SHAPES = {
         "description": "a large lumpy cloud with two smaller ones nearby",
         "parts": (
             (
-                _wobbly(1150.0, 1050.0, ((3, 0.15, 0.2), (5, 0.08, 1.0))),
-                -200.0,
-                100.0,
+                _wobbly(1050.0, 1250.0, ((3, 0.15, 0.2), (5, 0.08, 1.0))),
+                -100.0,
+                50.0,
             ),
             (
                 _wobbly(650.0, 800.0, ((2, 0.10, 0.9), (4, 0.08, 2.0))),
-                1750.0,
-                -900.0,
+                1050.0,
+                -1950.0,
             ),
-            (_ellipse(0.0, 0.0, 380.0, 450.0), -1350.0, 1550.0),
+            (_ellipse(0.0, 0.0, 380.0, 450.0), -900.0, 1950.0),
         ),
     },
     "lump": {
@@ -337,8 +334,8 @@ SHAPES = {
     "pair": {
         "description": "two parallel ovals side by side, staggered",
         "parts": (
-            (_ellipse(0.0, 0.0, 550.0, 1500.0), -800.0, -250.0),
-            (_ellipse(0.0, 0.0, 500.0, 1250.0), 800.0, 300.0),
+            (_ellipse(0.0, 0.0, 550.0, 2100.0), -800.0, -150.0),
+            (_ellipse(0.0, 0.0, 500.0, 1850.0), 800.0, 150.0),
         ),
     },
     "tandem": {
@@ -358,8 +355,8 @@ SHAPES = {
     "stagger": {
         "description": "long oval and a shorter, offset oval beside it",
         "parts": (
-            (_ellipse(0.0, 0.0, 650.0, 2200.0), -700.0, -300.0),
-            (_ellipse(0.0, 0.0, 500.0, 1300.0), 700.0, 1100.0),
+            (_ellipse(0.0, 0.0, 650.0, 2200.0), -800.0, -350.0),
+            (_ellipse(0.0, 0.0, 500.0, 1300.0), 800.0, 1450.0),
         ),
     },
 }
@@ -386,7 +383,7 @@ def _centroid(inside):
     return total_u / count, total_v / count, count * step * step
 
 
-def _placed_parts(shape):
+def _placed_parts(shape, shape_name=None):
     """Parts as (local shape centred on its own centroid, centre, area)."""
     placed = []
 
@@ -395,6 +392,8 @@ def _placed_parts(shape):
 
         def local(u, v, inside=inside, center_u=center_u, center_v=center_v):
             return inside(u + center_u, v + center_v)
+
+        local = _align_part_along_ridge(local)
 
         if offset_u is not None:
             center_u, center_v = offset_u, offset_v
@@ -410,7 +409,29 @@ def _placed_parts(shape):
         for local, center_u, center_v, area in placed
     ]
 
-    return _along_ridge(placed)
+    if shape_name == "satellite":
+        return _turn_along_ridge(placed)
+
+    return placed
+
+
+def _align_part_along_ridge(local):
+    """Rotate one part around its centroid so its long axis lies on Z."""
+    count, sum_uu, sum_vv, sum_uv = _moments([(local, 0.0, 0.0, 1.0)])
+    if not count:
+        return local
+
+    # A nearly round part has no reliable long axis; keep it as defined.
+    spread = math.hypot(sum_vv - sum_uu, 2.0 * sum_uv)
+    if spread < 0.05 * (sum_uu + sum_vv):
+        return local
+
+    angle = 0.5 * math.atan2(2.0 * sum_uv, sum_vv - sum_uu)
+    cos, sin = math.cos(angle), math.sin(angle)
+    return lambda u, v, local=local, cos=cos, sin=sin: local(
+        u * cos + v * sin,
+        -u * sin + v * cos,
+    )
 
 
 def _moments(placed):
@@ -437,14 +458,8 @@ def _moments(placed):
     return count, sum_uu, sum_vv, sum_uv
 
 
-def _along_ridge(placed):
-    """Turn the cloud so its long axis lies along the ridge (Z), and
-    round it off if it is more elongated than MAX_ELONGATION.
-
-    The cloud is rendered with its local Z on the crest. A shape whose
-    long axis is tilted would otherwise look turned away from the crest.
-    Rounding keeps the area and shortens only the along-ridge side.
-    """
+def _turn_along_ridge(placed):
+    """Turn the whole cloud so its long axis lies along the ridge (Z)."""
     count, sum_uu, sum_vv, sum_uv = _moments(placed)
 
     if not count:
@@ -460,33 +475,11 @@ def _along_ridge(placed):
             -u * sin + v * cos,
         )
 
-    placed = [
+    return [
         (
             turned(local),
             center_u * cos - center_v * sin,
             center_u * sin + center_v * cos,
-            area,
-        )
-        for local, center_u, center_v, area in placed
-    ]
-
-    # Spread of the turned shape along (v) and across (u) the ridge.
-    _, sum_uu, sum_vv, _ = _moments(placed)
-    elongation = math.sqrt(sum_vv / sum_uu)
-
-    if elongation <= MAX_ELONGATION:
-        return placed
-
-    factor = math.sqrt(elongation / MAX_ELONGATION)
-
-    def rounded(local):
-        return lambda u, v: local(u / factor, v * factor)
-
-    return [
-        (
-            rounded(local),
-            center_u * factor,
-            center_v / factor,
             area,
         )
         for local, center_u, center_v, area in placed
@@ -695,7 +688,7 @@ def build_variant(shape_name, companion=False):
     recipe = RECIPES["second" if companion else "main"]
     scale = recipe["scale"]
     shape = SHAPES[shape_name]
-    parts = _placed_parts(shape)
+    parts = _placed_parts(shape, shape_name)
     emitters = []
     live_by_type = [0.0] * len(recipe["particle_types"])
     pss_emitters = []
