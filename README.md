@@ -1,6 +1,6 @@
 # Updraft
 
-An X-Plane 12 plugin (via XPPython3) for glider soaring assistance, modeling convective thermals and mountain lee waves on top of X-Plane's own weather without overwriting it.
+An X-Plane 12 plugin for glider soaring assistance, modeling convective thermals and mountain lee waves on top of X-Plane's own weather.
 
 ## Features
 
