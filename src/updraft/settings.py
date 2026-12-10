@@ -44,6 +44,10 @@ class Settings:
 
     lenticular_clouds_enabled: bool = True
 
+    # Shows development-only controls and diagnostics. Edit the settings
+    # file by hand to change it; the control panel never does.
+    dev_mode: bool = False
+
     THERMAL_STRENGTH_MIN_MPS = 0.0
     THERMAL_STRENGTH_MAX_MPS = 6.0
     WAVE_STRENGTH_MIN_MPS = 0.0
@@ -207,6 +211,7 @@ class Settings:
         self.lenticular_clouds_enabled = bool(
             self.lenticular_clouds_enabled
         )
+        self.dev_mode = self.dev_mode is True
 
     def clamp_float(self, value, default, minimum, maximum):
         try:
@@ -217,8 +222,10 @@ class Settings:
 
     def reset_to_defaults(self):
         defaults = Settings()
+        dev_mode = self.dev_mode
         for name, value in defaults.__dict__.items():
             setattr(self, name, value)
+        self.dev_mode = dev_mode
 
     def to_dict(self):
         return {

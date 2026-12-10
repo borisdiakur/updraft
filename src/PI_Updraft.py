@@ -32,6 +32,7 @@ class PythonInterface:
 
         self.menu_id = None
         self.control_window = None
+        self.applied_extra_height_px = 0.0
         self.flight_loop_registered = False
         self.force_flight_loop_registered = False
 
@@ -77,7 +78,7 @@ class PythonInterface:
         )
         for label, refcon in (
             ("Open Updraft Control", "open_control"),
-            ("Run roll calibration pulse", "run_roll_calibration"),
+            # ("Run roll calibration pulse", "run_roll_calibration"),
         ):
             xp.appendMenuItem(
                 menuID=self.menu_id,
@@ -85,11 +86,21 @@ class PythonInterface:
                 refCon=refcon,
             )
 
+        screen_left, screen_top, _, _ = xp.getScreenBoundsGlobal()
+
+        window_width = 460
+        window_height = 540
+        left_margin = 100
+        top_margin = 80
+        
+        window_left = screen_left + left_margin
+        window_top = screen_top - top_margin
+        
         self.control_window = xp_imgui.Window(
-            left=100,
-            top=580,
-            right=560,
-            bottom=70,
+            left=window_left,
+            top=window_top,
+            right=window_left + window_width,
+            bottom=window_top - window_height,
             visible=0,
             draw=self.draw_control_window,
             refCon=None,
@@ -356,6 +367,29 @@ class PythonInterface:
             self.load_settings,
             self.lenticular_cloud_renderer,
         )
+        self.fit_control_window_height()
+
+    def fit_control_window_height(self):
+        """Grow the window for open sections and shrink it when closed."""
+        delta = (
+            self.control_panel.extra_height_px
+            - self.applied_extra_height_px
+        )
+
+        if abs(delta) < 1.0:
+            return
+
+        left, top, right, bottom = xp.getWindowGeometry(
+            self.control_window.windowID
+        )
+        xp.setWindowGeometry(
+            self.control_window.windowID,
+            left,
+            top,
+            right,
+            int(bottom - delta),
+        )
+        self.applied_extra_height_px = self.control_panel.extra_height_px
 
     def get_effect_status(self):
         if self.subsystem_errors:

@@ -7,14 +7,15 @@ from .constants import (
     CLOUD_RADAR_MAX_DRAW_SPACING_M,
     CLOUD_RADAR_MIN_DRAW_SPACING_M,
     LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
+    METERS_PER_DEGREE_LATITUDE,
 )
+from .explain import explain_thermals, explain_waves
 from .settings import Settings
 
 
 class ControlPanel:
     DIAGNOSTIC_MAP_SIZE_PX = 444.0
     DIAGNOSTIC_MAP_RANGE_M = 4000.0
-    CLOUD_OVERLAY_BLOCK_PX = 6.0
     THERMAL_TOP_FADE_START_FRACTION = 0.85
     WIND_INDICATOR_MARGIN_PX = 50.0
     WIND_INDICATOR_LENGTH_PX = 30.0
@@ -33,10 +34,24 @@ class ControlPanel:
     COMPASS_ARROW_HALF_WIDTH_PX = 9.0
     THERMAL_DRIFT_LINE_DIM_FACTOR = 0.55
 
+    # Pixels the window grows by while a section is open.
+    DEV_EXTRA_HEIGHT_PX = 400.0
+
+    ITEM_WIDTH_PX = 190.0
+    DIM_TEXT = (.62, .64, .68, 1.0)
+    LEVEL_MARKERS = {
+        "ok": ("[+]", (.45, .90, .55, 1.0)),
+        "warn": ("[!]", (1.0, .75, .30, 1.0)),
+        "bad": ("[-]", (1.0, .40, .40, 1.0)),
+        "info": ("[i]", (.62, .64, .68, 1.0)),
+    }
+
     def __init__(self):
         self.show_calibration = False
         self.render_cloud_stack = False
         self.cloud_overlay_detail = "Cloud overlay: not drawn yet."
+        self.dev_mode = False
+        self.extra_height_px = 0.0
 
     def draw(
         self,
@@ -54,6 +69,7 @@ class ControlPanel:
         on_load_settings,
         lenticular_cloud_renderer=None,
     ):
+        self.dev_mode = bool(settings.dev_mode)
         heading = float(
             getattr(aircraft_state, "true_heading_degrees", 0.0)
         ) % 360.0
@@ -65,59 +81,154 @@ class ControlPanel:
         )
 
         imgui.separator()
+        imgui.push_item_width(self.ITEM_WIDTH_PX)
+        extra = 0.0
 
-        if imgui.collapsing_header("Settings")[0]:
-            self.draw_settings(
+        if imgui.collapsing_header(
+            "Lift conditions",
+            flags=imgui.TREE_NODE_DEFAULT_OPEN,
+        )[0]:
+            start_y = imgui.get_cursor_pos_y()
+
+            self.draw_lift_conditions(
                 settings,
-                force_backend,
+                aircraft_state,
                 thermal_map,
+                wave_map,
                 cloud_radar,
                 weather_state,
-                status_text,
-                settings_message,
+            )
+
+            extra += max(0.0, imgui.get_cursor_pos_y() - start_y)
+
+        if imgui.collapsing_header("Settings")[0]:
+            start_y = imgui.get_cursor_pos_y()
+
+            self.draw_settings(
+                settings,
                 on_reset_settings,
                 on_save_settings,
                 on_load_settings,
             )
 
-        if imgui.collapsing_header("Debug")[0]:
-            self.draw_debug(
+            extra += max(0.0, imgui.get_cursor_pos_y() - start_y)
+
+        if self.dev_mode and imgui.collapsing_header("Developer")[0]:
+            extra += self.DEV_EXTRA_HEIGHT_PX
+            self.draw_developer(
+                settings,
                 thermal_map,
                 wave_map,
                 force_backend,
+                cloud_radar,
+                weather_state,
                 lenticular_cloud_renderer,
             )
+
+        imgui.pop_item_width()
+        self.extra_height_px = extra
+
+    # Text that never overflows: wrapped at the window edge, or cut with
+    # "..." where a single word (a file name) cannot wrap.
+
+    def wrapped(self, text, colour=None):
+        if colour is not None:
+            imgui.push_style_color(imgui.COLOR_TEXT, *colour)
+        imgui.text_wrapped(text)
+        if colour is not None:
+            imgui.pop_style_color()
+
+    def dim(self, text):
+        self.wrapped(text, self.DIM_TEXT)
+
+    def clipped(self, text, colour=None):
+        width = imgui.get_content_region_available_width()
+
+        while len(text) > 3 and imgui.calc_text_size(text).x > width:
+            text = text[: max(0, len(text) - 4)].rstrip() + "..."
+
+        if colour is not None:
+            imgui.text_colored(text, *colour)
+        else:
+            imgui.text(text)
+
+    def fields(self, parts, colour=None):
+        """Join short fields with " | ", starting a new line before one
+        would pass the window edge."""
+        width = imgui.get_content_region_available_width()
+        line = ""
+
+        for part in parts:
+            joined = f"{line} | {part}" if line else part
+
+            if line and imgui.calc_text_size(joined).x > width:
+                self.wrapped(line, colour)
+                line = part
+            else:
+                line = joined
+
+        if line:
+            self.wrapped(line, colour)
+
+    def draw_lift_conditions(
+        self,
+        settings,
+        aircraft_state,
+        thermal_map,
+        wave_map,
+        cloud_radar,
+        weather_state,
+    ):
+        imgui.text("Thermals:")
+        self.draw_checklist(
+            explain_thermals(
+                settings,
+                aircraft_state,
+                thermal_map,
+                weather_state,
+                cloud_radar,
+            )
+        )
+        waves = explain_waves(settings, wave_map)
+
+        if waves:
+            imgui.separator()
+            imgui.text("Waves:")
+            self.draw_checklist(waves)
+
+    def draw_checklist(self, lines):
+        for level, text in lines:
+            marker, colour = self.LEVEL_MARKERS[level]
+            imgui.text_colored(marker, *colour)
+            imgui.same_line()
+            imgui.text_wrapped(text)
 
     def draw_settings(
         self,
         settings,
-        force_backend,
-        thermal_map,
-        cloud_radar,
-        weather_state,
-        status_text,
-        settings_message,
         on_reset_settings,
         on_save_settings,
         on_load_settings,
     ):
-        if imgui.button("Reset settings"):
+        if imgui.button("Reset"):
             on_reset_settings()
         imgui.same_line()
-        if imgui.button("Save settings"):
+        if imgui.button("Save"):
             on_save_settings()
         imgui.same_line()
-        if imgui.button("Load settings"):
+        if imgui.button("Load"):
             on_load_settings()
         imgui.separator()
 
-        imgui.text("Thermal Controls")
         _, settings.master_enabled = imgui.checkbox(
-            "Master enable",
+            "Updraft enabled",
             settings.master_enabled,
         )
+
+        imgui.separator()
+        imgui.text("Thermals")
         _, settings.thermals_enabled = imgui.checkbox(
-            "Enable candidate thermal force",
+            "Enable thermal lift",
             settings.thermals_enabled,
         )
         _, settings.thermal_strength_mps = imgui.slider_float(
@@ -127,56 +238,10 @@ class ControlPanel:
             Settings.THERMAL_STRENGTH_MAX_MPS,
             "%.1f m/s",
         )
-        _, settings.thermal_placement_bias_enabled = imgui.checkbox(
-            "Terrain and solar placement bias",
-            settings.thermal_placement_bias_enabled,
-        )
         settings.thermal_gate_mode = "automatic"
 
-        _, settings.cloud_thermals_enabled = imgui.checkbox(
-            "Place thermals under detected cumulus",
-            settings.cloud_thermals_enabled,
-        )
-        imgui.text_disabled(
-            "Uses X-Plane's weather radar to find real cumulus and roots a "
-            "thermal under it. Falls back to terrain placement on blue days."
-        )
-        _, settings.cloud_thermal_strength_multiplier = imgui.slider_float(
-            "Cloud thermal strength",
-            settings.cloud_thermal_strength_multiplier,
-            1.0,
-            2.5,
-            "%.2fx",
-        )
-        imgui.text_disabled(
-            "How much stronger a cloud-marked thermal is than a blue one."
-        )
-        _, settings.cloud_thermal_frequency = imgui.slider_float(
-            "Working clouds",
-            settings.cloud_thermal_frequency,
-            0.0,
-            1.0,
-            "%.2f",
-        )
-        imgui.text_disabled(
-            "Share of suitable clouds that actually carry lift. Below 1.0 "
-            "leaves dead clouds in the sky, as a real field does."
-        )
-        _, settings.cloud_thermal_storms_enabled = imgui.checkbox(
-            "Model thunderstorms",
-            settings.cloud_thermal_storms_enabled,
-        )
-        imgui.text_disabled(
-            "Cumulonimbus gives violent lift ringed by violent sink. "
-            "Off means no lift under a thunderstorm at all."
-        )
-        imgui.text_disabled(cloud_radar.message)
-        imgui.text_disabled(self.cloud_overlay_detail)
-        self.draw_cloud_layers(weather_state)
-        imgui.text_disabled(thermal_map.regime_detail)
-
         imgui.separator()
-        imgui.text("Wave Controls")
+        imgui.text("Waves")
         _, settings.wave_force_enabled = imgui.checkbox(
             "Enable wave force",
             settings.wave_force_enabled,
@@ -188,25 +253,61 @@ class ControlPanel:
             Settings.WAVE_STRENGTH_MAX_MPS,
             "%.1f m/s",
         )
+        _, settings.lenticular_clouds_enabled = imgui.checkbox(
+            "Lenticular clouds",
+            settings.lenticular_clouds_enabled,
+        )
+
+        settings.validate()
+
+    def draw_developer(
+        self,
+        settings,
+        thermal_map,
+        wave_map,
+        force_backend,
+        cloud_radar,
+        weather_state,
+        lenticular_cloud_renderer=None,
+    ):
+        imgui.text("Developer settings")
+        _, settings.thermal_placement_bias_enabled = imgui.checkbox(
+            "Terrain and solar placement bias",
+            settings.thermal_placement_bias_enabled,
+        )
+        _, settings.cloud_thermals_enabled = imgui.checkbox(
+            "Place thermals under cumulus",
+            settings.cloud_thermals_enabled,
+        )
+        _, settings.cloud_thermal_strength_multiplier = imgui.slider_float(
+            "Cloud thermal strength",
+            settings.cloud_thermal_strength_multiplier,
+            1.0,
+            2.5,
+            "%.2fx",
+        )
+        _, settings.cloud_thermal_frequency = imgui.slider_float(
+            "Working clouds",
+            settings.cloud_thermal_frequency,
+            0.0,
+            1.0,
+            "%.2f",
+        )
+        _, settings.cloud_thermal_storms_enabled = imgui.checkbox(
+            "Model thunderstorms",
+            settings.cloud_thermal_storms_enabled,
+        )
         _, settings.wave_rotor_enabled = imgui.checkbox(
-            "Enable first-wave rotor sink zone",
+            "First-wave rotor sink zone",
             settings.wave_rotor_enabled,
         )
         _, settings.wave_rotor_strength_fraction = imgui.slider_float(
-            "Sink fraction",
+            "Rotor sink fraction",
             settings.wave_rotor_strength_fraction,
             0.0,
             1.0,
             "%.2f",
         )
-
-        imgui.separator()
-        imgui.text("Lenticular Clouds")
-        _, settings.lenticular_clouds_enabled = imgui.checkbox(
-            "Show clouds for eligible lee waves",
-            settings.lenticular_clouds_enabled,
-        )
-
         settings.validate()
 
         imgui.separator()
@@ -218,15 +319,53 @@ class ControlPanel:
             self.draw_calibration(settings)
             self.draw_wave_calibration(settings)
 
+        imgui.separator()
+        imgui.text("Diagnostics")
+        self.dim(cloud_radar.message)
+        self.dim(self.cloud_overlay_detail)
+        self.draw_overhead_sample(cloud_radar)
+        self.draw_cloud_layers(weather_state)
+        self.dim(thermal_map.regime_detail)
+        imgui.separator()
+        self.draw_debug(
+            thermal_map,
+            wave_map,
+            force_backend,
+            lenticular_cloud_renderer,
+        )
+
+    def draw_overhead_sample(self, cloud_radar):
+        """The radar reading the lift explanation is based on."""
+        sample = (
+            cloud_radar.sample_at(cloud_radar.latitude, cloud_radar.longitude)
+            if cloud_radar.available
+            else None
+        )
+
+        if sample is None:
+            self.dim("Radar over glider: no sample.")
+            return
+
+        self.fields(
+            [
+                "Radar over glider",
+                f"cover {sample['cloud_ratio']:.2f}",
+                f"rain {sample['precipitation_ratio']:.2f}",
+                f"base {sample['base_msl_m']:.0f} m",
+                f"top {sample['top_msl_m']:.0f} m MSL",
+            ],
+            self.DIM_TEXT,
+        )
+
     def draw_cloud_layers(self, weather_state):
         """What X-Plane reports, so cloud gating can be judged against it."""
         layers = getattr(weather_state, "cloud_layers", None) or []
 
         if not layers:
-            imgui.text_disabled("Reported cloud layers: none.")
+            self.dim("Reported cloud layers: none.")
             return
 
-        imgui.text_disabled("Reported cloud layers:")
+        self.dim("Reported cloud layers:")
 
         for layer in layers:
             base_msl_m = layer.get("base_msl_m")
@@ -236,8 +375,8 @@ class ControlPanel:
                 if base_msl_m is not None and top_msl_m is not None
                 else "extent unknown"
             )
-            imgui.text_disabled(
-                f"   {layer.get('type', 'Unknown')} "
+            self.dim(
+                f"  {layer.get('type', 'Unknown')} "
                 f"{layer.get('coverage_percent', 0.0):.0f}%, {extent}"
             )
 
@@ -253,31 +392,40 @@ class ControlPanel:
             if force_backend.available
             else (1.0, .35, .35, 1.0)
         )
-        imgui.text_colored(force_backend.message, *colour)
-        imgui.text(
-            f"Applied thermal: normal "
-            f"{force_backend.last_normal_force_n:+.0f} N | axial "
-            f"{force_backend.last_axial_force_n:+.0f} N | roll "
-            f"{force_backend.last_roll_moment_nm:+.0f} Nm"
+        self.fields(force_backend.message.split(" | "), colour)
+        self.fields(
+            [
+                "Applied thermal",
+                f"normal {force_backend.last_normal_force_n:+.0f} N",
+                f"axial {force_backend.last_axial_force_n:+.0f} N",
+                f"roll {force_backend.last_roll_moment_nm:+.0f} Nm",
+            ]
         )
         if force_backend.active_candidate_key is not None:
-            imgui.text(
-                f"Active {force_backend.active_effect}: "
-                f"{force_backend.active_candidate_key} | profile "
-                f"{force_backend.active_candidate_strength_mps:+.2f} m/s"
+            self.fields(
+                [
+                    f"Active {force_backend.active_effect}",
+                    str(force_backend.active_candidate_key),
+                    f"profile "
+                    f"{force_backend.active_candidate_strength_mps:+.2f} m/s",
+                ]
             )
 
         imgui.separator()
-        imgui.text(
-            f"Applied wave: normal "
-            f"{force_backend.last_wave_normal_force_n:+.0f} N | axial "
-            f"{force_backend.last_wave_axial_force_n:+.0f} N"
+        self.fields(
+            [
+                "Applied wave",
+                f"normal {force_backend.last_wave_normal_force_n:+.0f} N",
+                f"axial {force_backend.last_wave_axial_force_n:+.0f} N",
+            ]
         )
         if force_backend.wave_active_zone_kind != "None":
-            imgui.text(
-                f"Active wave zone: "
-                f"{force_backend.wave_active_zone_kind} | profile "
-                f"{force_backend.wave_active_strength_mps:+.2f} m/s"
+            self.fields(
+                [
+                    f"Active wave zone: {force_backend.wave_active_zone_kind}",
+                    f"profile "
+                    f"{force_backend.wave_active_strength_mps:+.2f} m/s",
+                ]
             )
 
         imgui.separator()
@@ -285,56 +433,64 @@ class ControlPanel:
             f"Wave altitude factor: "
             f"{wave_map.altitude_factor * 100:.0f}%"
         )
-        imgui.text(
+        self.dim(
             "Wave scan: dim orange dots pending, dim grey dots sampled, "
-            "dim green dots sampled dry terrain"
+            "dim green dots sampled dry terrain."
         )
-        imgui.text(
+        self.dim(
             "Lee wave: white wind barb (wind-from, knots), blue lift, "
-            "red sink, orange rotor sink; opacity = smoothed source "
-            "strength x glider altitude factor"
+            "red sink, orange rotor sink. Opacity is smoothed source "
+            "strength x glider altitude factor."
         )
         self.draw_wave_status(wave_map)
         imgui.separator()
         for index, item in enumerate(thermal_map.candidates, 1):
-            imgui.text(
-                f"T{index}: {item['status']} — "
-                f"{item.get('lifecycle_phase', 'Unknown')} "
-                f"{item.get('lifecycle_factor', 0.0) * 100:.0f}% | "
-                f"placement {item.get('placement_quality', 1.0):.2f}x"
+            self.fields(
+                [
+                    f"T{index}: {item['status']}",
+                    f"{item.get('lifecycle_phase', 'Unknown')} "
+                    f"{item.get('lifecycle_factor', 0.0) * 100:.0f}%",
+                    f"placement {item.get('placement_quality', 1.0):.2f}x",
+                ]
             )
-            imgui.text_disabled(
+            self.dim(
                 item.get(
                     "placement_detail",
                     "Awaiting terrain assessment",
                 )
             )
-        imgui.text_disabled(thermal_map.message)
+        self.dim(thermal_map.message)
         imgui.separator()
         _, self.render_cloud_stack = imgui.checkbox(
-            "Render cloud stack for visual inspection",
+            "Render cloud stack for inspection",
             self.render_cloud_stack,
         )
         if self.render_cloud_stack and lenticular_cloud_renderer is not None:
-            imgui.text_disabled(lenticular_cloud_renderer.message)
+            self.dim(lenticular_cloud_renderer.message)
             for filename, altitude_msl_m in lenticular_cloud_renderer.stack_layout:
-                imgui.text_disabled(
-                    f"  {filename} — {altitude_msl_m:.0f} m MSL"
-                )
+                self.layout_line(filename, altitude_msl_m)
             secondary_layout = getattr(
                 lenticular_cloud_renderer,
                 "secondary_stack_layout",
                 (),
             )
             if secondary_layout:
-                imgui.text_disabled(
+                self.dim(
                     f"Secondary stack "
                     f"(+{LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M:.0f} m E):"
                 )
                 for filename, altitude_msl_m in secondary_layout:
-                    imgui.text_disabled(
-                        f"  {filename} — {altitude_msl_m:.0f} m MSL"
-                    )
+                    self.layout_line(filename, altitude_msl_m)
+
+    def layout_line(self, filename, altitude_msl_m):
+        suffix = f" {altitude_msl_m:.0f} m MSL"
+        width = imgui.get_content_region_available_width()
+        room = max(
+            8,
+            int(width / max(1.0, imgui.calc_text_size("W").x)) - len(suffix) - 4,
+        )
+        name = filename if len(filename) <= room else filename[: room - 3] + "..."
+        self.clipped(f"  {name}{suffix}", self.DIM_TEXT)
 
     def draw_calibration(self, settings):
         _, settings.force_per_mps_n = imgui.slider_float(
@@ -424,7 +580,7 @@ class ControlPanel:
             )
         )
         imgui.separator()
-        imgui.text("Climb safety limiter — always active")
+        imgui.text("Climb safety limiter: always active")
         _, settings.force_climb_limit_fpm = imgui.slider_float(
             "Climb cutoff",
             settings.force_climb_limit_fpm,
@@ -484,7 +640,10 @@ class ControlPanel:
         heading,
     ):
         x, y = imgui.get_cursor_screen_pos()
-        size = self.DIAGNOSTIC_MAP_SIZE_PX
+        size = min(
+            self.DIAGNOSTIC_MAP_SIZE_PX,
+            imgui.get_content_region_available_width(),
+        )
         cx, cy = x + size / 2.0, y + size / 2.0
         scale = (size / 2.0) / self.DIAGNOSTIC_MAP_RANGE_M
         draw_list = imgui.get_window_draw_list()
@@ -892,13 +1051,12 @@ class ControlPanel:
         cloud_radar,
         heading,
     ):
-        """Shade the ground the radar reports cloud over, as one picture.
+        """Shade the ground the radar reports cloud over.
 
-        Each radar point stands for a cell of ground. They are painted
-        into screen-aligned blocks, so neighbouring cells join into a
-        cloud shape instead of showing as a grid of separate squares.
-        Older samples fade, so a stale picture looks stale rather than
-        reading as clear sky.
+        Cells are binned onto a north-aligned lattice fixed to the ground,
+        so each square turns with the map and keeps its place as the
+        glider moves. Squares stay large and see-through: sparse cloud
+        reads as a faint haze, not a grid of dots. Older samples fade.
         """
         spacing_m = min(
             max(
@@ -908,10 +1066,16 @@ class ControlPanel:
             ),
             CLOUD_RADAR_MAX_DRAW_SPACING_M,
         )
-        half_px = spacing_m * scale / 2.0
-        block_px = self.CLOUD_OVERLAY_BLOCK_PX
-        blocks_per_side = int(math.ceil(size / block_px))
-        blocks = {}
+        cosine = math.cos(math.radians(cloud_radar.latitude or 0.0))
+        glider_east_m = (
+            (cloud_radar.longitude or 0.0)
+            * METERS_PER_DEGREE_LATITUDE
+            * cosine
+        )
+        glider_north_m = (
+            (cloud_radar.latitude or 0.0) * METERS_PER_DEGREE_LATITUDE
+        )
+        squares = {}
         in_range = 0
 
         for cell in cloud_radar.relative_cells(
@@ -922,76 +1086,54 @@ class ControlPanel:
             if cell["cloud_ratio"] <= 0.0:
                 continue
 
-            px, py = self.map_point(
-                cx,
-                cy,
-                cell["east_m"],
-                cell["north_m"],
-                heading,
-                scale,
+            key = (
+                math.floor((cell["east_m"] + glider_east_m) / spacing_m),
+                math.floor((cell["north_m"] + glider_north_m) / spacing_m),
             )
             cover = cell["cloud_ratio"] * (
                 1.0 - (0.70 * cell["age_fraction"])
             )
             wet = cell["precipitation_ratio"] > 0.0
-            first_i = max(0, int((px - half_px - x) // block_px))
-            last_i = min(
-                blocks_per_side - 1,
-                int((px + half_px - x) // block_px),
+            old_cover, old_wet = squares.get(key, (0.0, False))
+            squares[key] = (max(old_cover, cover), old_wet or wet)
+
+        half_m = spacing_m / 2.0
+
+        for (i, j), (cover, wet) in squares.items():
+            east_m = (i + 0.5) * spacing_m - glider_east_m
+            north_m = (j + 0.5) * spacing_m - glider_north_m
+            alpha = 0.05 + (0.33 * cover)
+            colour = (
+                imgui.get_color_u32_rgba(.45, .55, .95, alpha)
+                if wet
+                else imgui.get_color_u32_rgba(.88, .90, .96, alpha)
             )
-            first_j = max(0, int((py - half_px - y) // block_px))
-            last_j = min(
-                blocks_per_side - 1,
-                int((py + half_px - y) // block_px),
+            corners = [
+                self.map_point(
+                    cx,
+                    cy,
+                    east_m + dx * half_m,
+                    north_m + dy * half_m,
+                    heading,
+                    scale,
+                )
+                for dx, dy in ((-1, -1), (1, -1), (1, 1), (-1, 1))
+            ]
+            draw_list.add_quad_filled(
+                corners[0][0],
+                corners[0][1],
+                corners[1][0],
+                corners[1][1],
+                corners[2][0],
+                corners[2][1],
+                corners[3][0],
+                corners[3][1],
+                colour,
             )
-
-            for i in range(first_i, last_i + 1):
-                for j in range(first_j, last_j + 1):
-                    old_cover, old_wet = blocks.get((i, j), (0.0, False))
-                    blocks[(i, j)] = (
-                        max(old_cover, cover),
-                        old_wet or wet,
-                    )
-
-        rows = {}
-
-        for (i, j), (cover, wet) in blocks.items():
-            # Steps of an eighth, so neighbouring blocks can share one rect.
-            rows.setdefault(j, []).append((i, round(cover * 8.0) / 8.0, wet))
-
-        rects = 0
-
-        for j, row in rows.items():
-            row.sort()
-            top = y + (j * block_px)
-            bottom = min(top + block_px, y + size)
-            start, previous, level, wet = row[0][0], row[0][0], row[0][1], row[0][2]
-
-            for i, cover, is_wet in row[1:] + [(None, None, None)]:
-                if i == previous + 1 and cover == level and is_wet == wet:
-                    previous = i
-                    continue
-
-                # A floor, so a thin cloud is visible at all.
-                alpha = 0.12 + (0.28 * level)
-                colour = (
-                    imgui.get_color_u32_rgba(.45, .55, .95, alpha)
-                    if wet
-                    else imgui.get_color_u32_rgba(.88, .90, .96, alpha)
-                )
-                draw_list.add_rect_filled(
-                    x + (start * block_px),
-                    top,
-                    min(x + ((previous + 1) * block_px), x + size),
-                    bottom,
-                    colour,
-                )
-                rects += 1
-                start, previous, level, wet = i, i, cover, is_wet
 
         self.cloud_overlay_detail = (
             f"Cloud overlay: {len(cloud_radar.cells)} cached, "
-            f"{in_range} in range, {len(blocks)} blocks in {rects} rects."
+            f"{in_range} in range, {len(squares)} squares."
         )
 
     def draw_wave_scan_coverage(
@@ -1122,6 +1264,9 @@ class ControlPanel:
         colours = {"Eligible": (.25, .90, .40)}
 
         for item in thermal_map.candidates:
+            if item["status"] != "Eligible" and not self.dev_mode:
+                continue
+
             origin_x, origin_y = self.map_point(
                 cx,
                 cy,
@@ -1185,6 +1330,9 @@ class ControlPanel:
     ):
         colours = {"Eligible": (.25, .90, .40)}
         for index, item in enumerate(thermal_map.candidates, 1):
+            if item["status"] != "Eligible" and not self.dev_mode:
+                continue
+
             px, py = self.map_point(
                 cx,
                 cy,
@@ -1247,9 +1395,9 @@ class ControlPanel:
             f"{wave_map.wind_speed_mps:.1f} m/s wind-to "
             f"{wave_map.wind_to_bearing_degrees:.0f} deg"
         )
-        imgui.text(f"Wave {wave_map.status}: {wind}")
+        self.wrapped(f"Wave {wave_map.status}: {wind}")
         if not wave_map.regional_sources:
-            imgui.text_disabled(
+            self.dim(
                 "No persistent source yet: complete pending scan dots, "
                 "or terrain/wind may not meet the ridge criteria."
             )
@@ -1263,13 +1411,17 @@ class ControlPanel:
                 "eligibility_message",
                 "awaiting wind assessment",
             )
-            imgui.text(
-                f"W{index}: {state} | ridge "
-                f"{source['bearing_degrees']:.0f} deg | bar "
-                f"{source.get('half_length_m', 0.0) * 2.0 / 1000.0:.0f} km | "
-                f"strength {source['strength'] * 100:.0f}% | {eligibility}"
+            self.fields(
+                [
+                    f"W{index}: {state}",
+                    f"ridge {source['bearing_degrees']:.0f} deg",
+                    f"bar "
+                    f"{source.get('half_length_m', 0.0) * 2.0 / 1000.0:.0f} km",
+                    f"strength {source['strength'] * 100:.0f}%",
+                ]
             )
-        imgui.text_disabled(wave_map.message)
+            self.dim(eligibility)
+        self.dim(wave_map.message)
 
     def draw_map_background(
         self,

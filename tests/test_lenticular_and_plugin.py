@@ -417,6 +417,10 @@ class TestCloudInspectionStack(unittest.TestCase):
 
         fake_imgui = mock.MagicMock()
         fake_imgui.checkbox.return_value = (True, True)
+        fake_imgui.get_content_region_available_width.return_value = 428.0
+        fake_imgui.calc_text_size.side_effect = lambda text: (
+            types.SimpleNamespace(x=7.0 * len(text))
+        )
         thermal_map = types.SimpleNamespace(candidates=[], message="ok")
         wave_map = types.SimpleNamespace(
             altitude_factor=1.0,
@@ -452,10 +456,54 @@ class TestCloudInspectionStack(unittest.TestCase):
             )
 
         fake_imgui.checkbox.assert_called_once_with(
-            "Render cloud stack for visual inspection",
+            "Render cloud stack for inspection",
             False,
         )
         self.assertTrue(panel.render_cloud_stack)
+
+    def test_debug_ui_never_draws_text_wider_than_the_window(self):
+        panel = ControlPanel()
+        panel.render_cloud_stack = True
+        fake_imgui = mock.MagicMock()
+        fake_imgui.checkbox.return_value = (True, True)
+        fake_imgui.get_content_region_available_width.return_value = 428.0
+        fake_imgui.calc_text_size.side_effect = lambda text: (
+            types.SimpleNamespace(x=7.0 * len(text))
+        )
+        thermal_map = types.SimpleNamespace(candidates=[], message="ok")
+        wave_map = types.SimpleNamespace(
+            altitude_factor=1.0,
+            wind_to_bearing_degrees=None,
+            wind_sample_label="",
+            wind_speed_mps=0.0,
+            regional_sources=[],
+            status="idle",
+            message="ok",
+        )
+        force_backend = types.SimpleNamespace(
+            available=True,
+            message="x" * 200,
+            last_normal_force_n=0.0,
+            last_axial_force_n=0.0,
+            last_roll_moment_nm=0.0,
+            active_candidate_key=None,
+            last_wave_normal_force_n=0.0,
+            last_wave_axial_force_n=0.0,
+            wave_active_zone_kind="None",
+        )
+        renderer = types.SimpleNamespace(
+            message="ok",
+            stack_layout=[("lenticular_" + "very_long_" * 12 + ".obj", 1600.0)],
+        )
+
+        with mock.patch("updraft.ui.imgui", fake_imgui):
+            panel.draw_debug(thermal_map, wave_map, force_backend, renderer)
+
+        # text() and text_colored() do not wrap; the rest wrap themselves.
+        for call in fake_imgui.text.call_args_list:
+            self.assertLessEqual(7.0 * len(call.args[0]), 428.0)
+        for call in fake_imgui.text_colored.call_args_list:
+            self.assertLessEqual(7.0 * len(call.args[0]), 428.0)
 
 
 class TestPythonInterface(unittest.TestCase):
@@ -467,6 +515,7 @@ class TestPythonInterface(unittest.TestCase):
         fake_xp.getDatai.return_value = 0
         fake_xp.createProbe.return_value = "probe"
         fake_xp.getWeatherAtLocation.return_value = None
+        fake_xp.getScreenBoundsGlobal.return_value = (0, 1080, 1920, 0)
         fake_xp_imgui = mock.MagicMock()
 
         with (

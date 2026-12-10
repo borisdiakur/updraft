@@ -270,3 +270,23 @@ class TestThermalMap(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRainedOn(unittest.TestCase):
+    def radar(self, precipitation, available=True):
+        return types.SimpleNamespace(
+            available=available,
+            sample_at=lambda lat, lon: {"precipitation_ratio": precipitation},
+        )
+
+    def test_rain_on_radar_blocks_terrain_thermals(self):
+        thermal_map = ThermalMap()
+        self.assertTrue(thermal_map._rained_on(0.0, 0.0, self.radar(0.5)))
+        self.assertFalse(thermal_map._rained_on(0.0, 0.0, self.radar(0.0)))
+
+    def test_no_radar_data_never_blocks(self):
+        thermal_map = ThermalMap()
+        self.assertFalse(thermal_map._rained_on(0.0, 0.0, None))
+        self.assertFalse(
+            thermal_map._rained_on(0.0, 0.0, self.radar(0.9, available=False))
+        )

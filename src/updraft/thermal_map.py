@@ -250,7 +250,19 @@ class ThermalMap:
                 altitude_msl_m,
                 weather_state,
                 settings,
+                cloud_radar,
             )
+
+        if self.source != "cloud":
+            self.candidates = [
+                candidate
+                for candidate in self.candidates
+                if not self._rained_on(
+                    candidate["latitude"],
+                    candidate["longitude"],
+                    cloud_radar,
+                )
+            ]
 
         self._apply_environment_gate(weather_state, settings)
         self._update_drifted_positions(
@@ -433,6 +445,7 @@ class ThermalMap:
         altitude_msl_m,
         weather,
         settings,
+        cloud_radar=None,
     ):
         selected = []
         selected_keys = set()
@@ -444,6 +457,13 @@ class ThermalMap:
 
             cell = self.opportunity_cells[old["key"]]
             if cell["sample"] is None or cell["sample"]["is_wet"]:
+                continue
+
+            if self._rained_on(
+                cell["latitude"],
+                cell["longitude"],
+                cloud_radar,
+            ):
                 continue
 
             old_drift_east, old_drift_north, _, _ = (
@@ -488,6 +508,13 @@ class ThermalMap:
             cell = self.opportunity_cells[key]
 
             if cell["sample"] is None or cell["sample"]["is_wet"]:
+                continue
+
+            if self._rained_on(
+                cell["latitude"],
+                cell["longitude"],
+                cloud_radar,
+            ):
                 continue
 
             quality, detail = self._placement_quality(
@@ -546,6 +573,18 @@ class ThermalMap:
             )
 
         self.candidates = selected
+
+    def _rained_on(self, latitude, longitude, cloud_radar):
+        """Radar shows rain here; the air under a rain shaft sinks."""
+        if cloud_radar is None or not cloud_radar.available:
+            return False
+
+        sample = cloud_radar.sample_at(latitude, longitude)
+
+        return (
+            sample is not None
+            and sample["precipitation_ratio"] > CLOUD_THERMAL_MAX_PRECIPITATION
+        )
 
     # Cloud-marked thermals ----------------------------------------------
 
@@ -922,7 +961,31 @@ class ThermalMap:
         return factor
 
     def _cloud_signature(self, cell, weather, settings=None):
+        return self._assess_cloud(cell, weather, settings)[0]
+
+    def assess_overhead_cloud(self, cloud_radar, weather, settings):
+        """Plain-language verdict on the cloud over the glider.
+
+        Returns None without cloud overhead, else (works, reason).
+        """
+        if cloud_radar is None or not cloud_radar.available:
+            return None
+
+        sample = cloud_radar.sample_at(
+            cloud_radar.latitude,
+            cloud_radar.longitude,
+        )
+
+        if sample is None or sample["cloud_ratio"] < CLOUD_THERMAL_MIN_COVER:
+            return None
+
+        signature, reason = self._assess_cloud(sample, weather, settings)
+        return signature is not None, reason
+
+    def _assess_cloud(self, cell, weather, settings=None):
         """Is this radar cell a cloud that raises thermals?
+
+        Returns (signature, reason); reason says why not, for the panel.
 
         Type decides first where it is known: cirrus raises nothing, and
         stratus counts only where it looks convective rather than flat or
@@ -934,7 +997,7 @@ class ThermalMap:
         cloud_type = layer.get("type") if layer else None
 
         if cloud_type == "Cirrus":
-            return None
+            return None, "High cirrus cloud does not raise thermals."
 
         storm = cloud_type == "Cumulonimbus"
 
@@ -942,30 +1005,33 @@ class ThermalMap:
             settings is not None
             and not settings.cloud_thermal_storms_enabled
         ):
-            return None
+            return None, "Thunderstorm lift is switched off."
 
         if (
             not storm
             and cell["precipitation_ratio"]
             > CLOUD_THERMAL_MAX_PRECIPITATION
         ):
-            return None
+            return None, "It is raining from this cloud."
 
         cover = cell["cloud_ratio"]
 
-        if not CLOUD_THERMAL_MIN_COVER <= cover <= CLOUD_THERMAL_MAX_COVER:
-            return None
+        if cover < CLOUD_THERMAL_MIN_COVER:
+            return None, "Cloud patch is too small."
+
+        if cover > CLOUD_THERMAL_MAX_COVER:
+            return None, "Sky is closed up; no sun reaches the ground."
 
         ground_msl_m = getattr(weather, "ground_msl_m", 0.0)
         base_agl_m = cell["base_msl_m"] - ground_msl_m
 
         if base_agl_m < CLOUD_THERMAL_MIN_BASE_AGL_M:
-            return None
+            return None, "Cloud base is too low (fog or low stratus)."
 
         base_factor = self._cloud_base_factor(base_agl_m, weather)
 
         if base_factor <= 0.0:
-            return None
+            return None, "Cloud base is too high for surface heat."
 
         top_agl_m = self._cloud_top_agl_m(
             cell,
@@ -980,8 +1046,11 @@ class ThermalMap:
             else CLOUD_THERMAL_MAX_DEPTH_M
         )
 
-        if not CLOUD_THERMAL_MIN_DEPTH_M <= depth_m <= maximum_depth_m:
-            return None
+        if depth_m < CLOUD_THERMAL_MIN_DEPTH_M:
+            return None, "Cloud is flat: no vertical growth, no thermal."
+
+        if depth_m > maximum_depth_m:
+            return None, "Cloud is a deep layer, not a thermal cloud."
 
         # Cover is the share of the radar cell the cloud fills, so it
         # measures cloud size, not how good the cloud is. Vertical
@@ -996,12 +1065,12 @@ class ThermalMap:
         )
 
         if type_factor <= 0.0:
-            return None
+            return None, "Flat layer cloud: no thermal under it."
 
         depth_factor = min(1.0, depth_m / CLOUD_THERMAL_STRONG_DEPTH_M)
         size_factor = min(1.0, cover / CLOUD_THERMAL_FULL_CELL_COVER)
 
-        return {
+        signature = {
             "base_agl_m": base_agl_m,
             "base_factor": base_factor,
             "top_agl_m": top_agl_m,
@@ -1013,6 +1082,7 @@ class ThermalMap:
             "cloud_type": cloud_type or "unclassified",
             "quality": (0.75 * depth_factor) + (0.25 * size_factor),
         }
+        return signature, None
 
     def _make_cloud_candidate(
         self,
