@@ -17,7 +17,7 @@ class TestSettings(unittest.TestCase):
         settings.thermal_strength_mps = 99.0
         settings.wave_strength_mps = -5.0
         settings.thermal_gate_mode = "invalid_mode"
-        settings.cloud_thermal_frequency = "not_a_number"
+        settings.cloud_thermal_coverage = "not_a_number"
         settings.master_enabled = 0
 
         settings.validate()
@@ -31,7 +31,7 @@ class TestSettings(unittest.TestCase):
         self.assertEqual(settings.wave_strength_mps, Settings.WAVE_STRENGTH_MAX_MPS)
         self.assertEqual(Settings.WAVE_STRENGTH_MAX_MPS, 6.0)
         self.assertEqual(settings.thermal_gate_mode, "automatic")
-        self.assertAlmostEqual(settings.cloud_thermal_frequency, 0.80)
+        self.assertAlmostEqual(settings.cloud_thermal_coverage, 0.80)
 
     def test_dict_round_trip_and_schema_validation(self):
         settings = Settings()

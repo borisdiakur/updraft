@@ -30,7 +30,6 @@ class WaveMap:
         self.aircraft_north_m = 0.0
         self.wave_bands = []
         self.rotor_zones = []
-        self.rotor_zone = None
         self.wind_to_bearing_degrees = None
         self.wind_speed_mps = 0.0
         self.wind_sample_label = "Unavailable"
@@ -1522,7 +1521,6 @@ class WaveMap:
     def _build_geometry(self):
         self.wave_bands = []
         self.rotor_zones = []
-        self.rotor_zone = None
         self.blocked_source_count = 0
         self.band_spacing_m = self._band_spacing()
 
@@ -1563,12 +1561,6 @@ class WaveMap:
         self.display_strength = max(
             (band["strength"] for band in self.wave_bands),
             default=0.0,
-        )
-
-        self.rotor_zone = (
-            max(self.rotor_zones, key=lambda zone: zone["strength"])
-            if self.rotor_zones
-            else None
         )
 
     def _band_spacing(self):
@@ -1660,36 +1652,42 @@ class WaveMap:
             self.wind_to_bearing_degrees,
             1.0,
         )
+        spacing = self.band_spacing_m
+        half_width_m = spacing * WAVE_ROTOR_HALF_WIDTH_FRACTION
 
-        center_distance_m = (
-            WAVE_ROTOR_START_DISTANCE_M + WAVE_ROTOR_END_DISTANCE_M
-        ) / 2.0
+        # One rotor under each lift band's wave crest.
+        for index in range(0, WAVE_BAND_COUNT, 2):
+            distance_m = spacing * (index + 1.5)
+            center_east_m = geometry["east_m"] + wind_east * distance_m
+            center_north_m = geometry["north_m"] + wind_north * distance_m
+            bearing_degrees = geometry["bearing_degrees"]
 
-        center_east_m = geometry["east_m"] + wind_east * center_distance_m
-        center_north_m = geometry["north_m"] + wind_north * center_distance_m
-        bearing_degrees = geometry["bearing_degrees"]
+            if self._footprint_blocked_by_terrain(
+                center_east_m,
+                center_north_m,
+                bearing_degrees,
+                geometry["half_length_m"],
+                half_width_m,
+                geometry["blockers"],
+            ):
+                break
 
-        if self._footprint_blocked_by_terrain(
-            center_east_m,
-            center_north_m,
-            bearing_degrees,
-            geometry["half_length_m"],
-            WAVE_ROTOR_HALF_WIDTH_M,
-            geometry["blockers"],
-        ):
-            return
-
-        self._add_or_merge_rotor_zone(
-            {
-                "kind": "Rotor sink",
-                "strength": geometry["strength"],
-                "center_east_m": center_east_m,
-                "center_north_m": center_north_m,
-                "bearing_degrees": bearing_degrees,
-                "half_length_m": geometry["half_length_m"],
-                "half_width_m": WAVE_ROTOR_HALF_WIDTH_M,
-            }
-        )
+            self._add_or_merge_rotor_zone(
+                {
+                    "kind": "Rotor",
+                    "strength": (
+                        geometry["strength"]
+                        * WAVE_PRIMARY_DECAY_FACTOR ** (index // 2)
+                    ),
+                    "center_east_m": center_east_m,
+                    "center_north_m": center_north_m,
+                    "bearing_degrees": bearing_degrees,
+                    "wind_east": wind_east,
+                    "wind_north": wind_north,
+                    "half_length_m": geometry["half_length_m"],
+                    "half_width_m": half_width_m,
+                }
+            )
 
     def _add_or_merge_rotor_zone(self, zone):
         for existing in self.rotor_zones:

@@ -48,6 +48,31 @@ THERMAL_LIFECYCLE_MATURE_SECONDS = 600.0
 THERMAL_LIFECYCLE_DECAY_SECONDS = 180.0
 THERMAL_LIFECYCLE_DORMANT_SECONDS = 240.0
 
+# A cumulus carries one lifecycle for all thermals beneath it. X-Plane
+# clouds never change visibly, so a dormant cloud keeps a floor of lift.
+CLOUD_LIFECYCLE_GROW_SECONDS = 300.0
+CLOUD_LIFECYCLE_MATURE_SECONDS = 1200.0
+CLOUD_LIFECYCLE_DECAY_SECONDS = 300.0
+CLOUD_LIFECYCLE_DORMANT_SECONDS = 180.0
+CLOUD_LIFECYCLE_DORMANT_FLOOR = 0.25
+# How far a single thermal under a cloud may pulse below the cloud's level.
+CLOUD_LIFECYCLE_PULSE_DEPTH = 0.25
+
+# Cloud shadow cools the ground; thermals thin out there and in the
+# cooled trail behind the shadow.
+CLOUD_SHADE_RECOVERY_SECONDS = 600.0
+CLOUD_SHADE_LAG_SAMPLES = 3
+CLOUD_SHADE_MAX_OFFSET_M = 5000.0
+CLOUD_SHADE_MIN_ELEVATION_DEGREES = 10.0
+CLOUD_SHADE_FULL_OPACITY_DEPTH_M = 800.0
+CLOUD_SHADE_MAX_SUPPRESSION = 0.85
+# Thermals favour the windward edge of a cloud once the wind is strong:
+# none below the first speed, full bias at the second.
+CLOUD_WINDWARD_MIN_WIND_MPS = 3.0
+CLOUD_WINDWARD_FULL_WIND_MPS = 10.0
+CLOUD_WINDWARD_PROBE_DISTANCE_M = 900.0
+CLOUD_WINDWARD_BIAS = 0.5
+
 STANDARD_GRAVITY_MPS2 = 9.80665
 THERMAL_FORCE_MINIMUM_AIRSPEED_MPS = 15.0
 THERMAL_FORCE_FALLBACK_MASS_KG = 500.0
@@ -133,6 +158,10 @@ CLOUD_THERMAL_PLACEMENT_JITTER = 0.45
 CLOUD_THERMAL_REDERIVE_DISTANCE_M = 1200.0
 CLOUD_THERMAL_REDERIVE_INTERVAL_SECONDS = 5.0
 CLOUD_THERMAL_MINIMUM_SPACING_M = 330.0
+# Cores overlap on the placement grid, so the share of a cloud's
+# footprint they cover rises as 1 - exp(-rate * keep chance). Fitted
+# by simulating a cloud at keep chances from 0.1 to 1.
+CLOUD_THERMAL_COVERAGE_RATE = 5.0
 CLOUD_THERMAL_SOURCE_HOLD_SECONDS = 8.0
 CLOUD_THERMAL_CORE_RADIUS_MIN_M = 320.0
 CLOUD_THERMAL_CORE_RADIUS_MAX_M = 700.0
@@ -237,9 +266,15 @@ WAVE_BLOCKING_ABOVE_CREST_M = 150.0
 WAVE_DETECTION_WIND_CHANGE_DEGREES = 15.0
 WAVE_DETECTION_MIN_INTERVAL_SECONDS = 10.0
 WAVE_DETECTION_MAX_ELAPSED_SECONDS = 10.0
-WAVE_ROTOR_START_DISTANCE_M = 250.0
-WAVE_ROTOR_END_DISTANCE_M = 1500.0
-WAVE_ROTOR_HALF_WIDTH_M = 500.0
+# A rotor sits under each wave crest (a quarter wavelength downwind of a
+# lift band centre), as wide as this share of the band spacing.
+WAVE_ROTOR_HALF_WIDTH_FRACTION = 0.25
+# Rotors are low-level: full strength up to the first height, none above
+# the second (metres above ground).
+WAVE_ROTOR_FULL_AGL_M = 1500.0
+WAVE_ROTOR_TOP_AGL_M = 3000.0
+# Vertical gust, m/s, at full turbulence setting in the middle of a rotor.
+WAVE_ROTOR_GUST_PEAK_MPS = 5.0
 
 LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M = 2500.0
 LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M = 800.0

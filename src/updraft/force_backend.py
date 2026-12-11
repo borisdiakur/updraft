@@ -1,4 +1,5 @@
 import math
+import random
 
 from XPPython3 import xp
 
@@ -6,14 +7,55 @@ from .constants import (
     STANDARD_GRAVITY_MPS2,
     THERMAL_FORCE_FALLBACK_MASS_KG,
     THERMAL_FORCE_MINIMUM_AIRSPEED_MPS,
-    WAVE_ZONE_CORE_ALONG_FRACTION,
-    WAVE_ZONE_CORE_CROSS_FRACTION,
+    WAVE_ROTOR_FULL_AGL_M,
+    WAVE_ROTOR_GUST_PEAK_MPS,
+    WAVE_ROTOR_TOP_AGL_M,
 )
+from .lift_map import zone_containment_factor
 from .thermal_map import core_lift_factor, thermal_intensity
+
+
+class GustNoise:
+    """Irregular jolts: eases between random targets every 0.25-1.1 s."""
+
+    def __init__(self, rng):
+        self.rng = rng
+        self.start = 0.0
+        self.target = 0.0
+        self.value = 0.0
+        self.elapsed = 0.0
+        self.duration = 0.5
+
+    def step(self, seconds):
+        self.elapsed += seconds
+
+        if self.elapsed >= self.duration:
+            self.start = self.target
+            self.target = self.rng.choice((-1.0, 1.0)) * (
+                self.rng.random() ** 0.6
+            )
+            self.duration = self.rng.uniform(0.25, 1.1)
+            self.elapsed = 0.0
+
+        fraction = max(0.0, min(1.0, self.elapsed / self.duration))
+        eased = fraction * fraction * (3.0 - 2.0 * fraction)
+        self.value = self.start + (self.target - self.start) * eased
+
+        return self.value
 
 
 class ForceBackend:
     def __init__(self):
+        self.rng = random.Random()
+        self.gust_vertical = GustNoise(self.rng)
+        self.gust_axial = GustNoise(self.rng)
+        self.gust_roll = GustNoise(self.rng)
+        self.rotor_target = 0.0
+        self.rotor_level = 0.0
+        self.rotor_active = False
+        self.last_rotor_normal_force_n = 0.0
+        self.last_rotor_axial_force_n = 0.0
+        self.last_rotor_roll_moment_nm = 0.0
         self.normal_force_dataref = None
         self.axial_force_dataref = None
         self.roll_moment_dataref = None
@@ -116,6 +158,9 @@ class ForceBackend:
             self.last_axial_force_n = 0.0
             self.last_wave_normal_force_n = 0.0
             self.last_wave_axial_force_n = 0.0
+            self.last_rotor_normal_force_n = 0.0
+            self.last_rotor_axial_force_n = 0.0
+            self.last_rotor_roll_moment_nm = 0.0
             self.last_roll_moment_nm = (
                 settings.force_roll_calibration_moment_nm
             )
@@ -144,6 +189,7 @@ class ForceBackend:
             elapsed_seconds,
         )
 
+        self.update_rotor_turbulence(settings, elapsed_seconds)
         self.apply_forces()
         self.message = f"{thermal_message} | {wave_message}"
 
@@ -234,6 +280,8 @@ class ForceBackend:
         settings,
         elapsed_seconds,
     ):
+        self.rotor_target = 0.0
+
         if not settings.wave_force_enabled:
             self.ramp_wave_zero(
                 settings.wave_force_gate_close_ramp_n_per_second,
@@ -282,6 +330,11 @@ class ForceBackend:
             )
 
         zone = self.find_wave_zone(aircraft_state, wave_map, settings)
+        self.rotor_target = self.rotor_intensity(
+            aircraft_state,
+            wave_map,
+            settings,
+        ) * min(1.0, altitude_factor)
 
         if zone is None:
             self.ramp_wave_zero(
@@ -507,24 +560,21 @@ class ForceBackend:
                 }
             )
 
-        if settings.wave_rotor_enabled and wave_map.rotor_zone is not None:
-            factor = self.zone_containment_factor(
-                wave_map.rotor_zone,
-                aircraft_state,
-            )
+        rotor = self.rotor_state(aircraft_state, wave_map, settings)
 
-            if factor > 0.0:
-                zones.append(
-                    {
-                        "kind": "Rotor sink",
-                        "strength_mps": (
-                            -settings.wave_strength_mps
-                            * wave_map.rotor_zone.get("strength", 0.0)
-                            * settings.wave_rotor_strength_fraction
-                            * factor
-                        ),
-                    }
-                )
+        if rotor is not None:
+            zones.append(
+                {
+                    "kind": "Rotor",
+                    "strength_mps": (
+                        -settings.wave_strength_mps
+                        * settings.wave_rotor_strength_fraction
+                        * rotor["profile"]
+                        * rotor["strength"]
+                        * rotor["height_factor"]
+                    ),
+                }
+            )
 
         return (
             None
@@ -532,43 +582,100 @@ class ForceBackend:
             else max(zones, key=lambda zone: abs(zone["strength_mps"]))
         )
 
-    def zone_containment_factor(self, zone, aircraft_state):
-        glider_east = 0.0
-        glider_north = 0.0
-        relative_east = glider_east - zone["center_relative_east_m"]
-        relative_north = glider_north - zone["center_relative_north_m"]
+    def rotor_state(self, aircraft_state, wave_map, settings):
+        """The rotor containing the glider, or None.
 
-        bearing = math.radians(zone["bearing_degrees"])
-        along_east = math.sin(bearing)
-        along_north = math.cos(bearing)
-        cross_east = math.cos(bearing)
-        cross_north = -math.sin(bearing)
+        `profile` runs from +1 (sink) on the downwind side to -1 (lift)
+        on the upwind side, 0 in the middle.
+        """
+        if not settings.wave_rotor_enabled:
+            return None
 
-        along = relative_east * along_east + relative_north * along_north
-        cross = relative_east * cross_east + relative_north * cross_north
+        height_factor = 1.0 - self.smoothstep(
+            (aircraft_state.agl_m - WAVE_ROTOR_FULL_AGL_M)
+            / (WAVE_ROTOR_TOP_AGL_M - WAVE_ROTOR_FULL_AGL_M)
+        )
 
-        half_length = max(1.0, zone.get("half_length_m", 1.0))
-        half_width = max(1.0, zone.get("half_width_m", 1.0))
+        if height_factor <= 0.0:
+            return None
 
-        if abs(along) >= half_length or abs(cross) >= half_width:
+        best = None
+
+        for zone in getattr(wave_map, "rotor_zones", ()):
+            factor = self.zone_containment_factor(zone, aircraft_state)
+
+            if factor <= 0.0:
+                continue
+
+            downwind_m = (
+                -zone["center_relative_east_m"] * zone["wind_east"]
+                - zone["center_relative_north_m"] * zone["wind_north"]
+            )
+            across = max(
+                -1.0,
+                min(1.0, downwind_m / max(1.0, zone["half_width_m"])),
+            )
+            candidate = {
+                "profile": math.sin(0.5 * math.pi * across) * factor,
+                "factor": factor,
+                "strength": zone.get("strength", 0.0),
+                "height_factor": height_factor,
+            }
+
+            if best is None or (
+                candidate["factor"] * candidate["strength"]
+                > best["factor"] * best["strength"]
+            ):
+                best = candidate
+
+        return best
+
+    def rotor_intensity(self, aircraft_state, wave_map, settings):
+        rotor = self.rotor_state(aircraft_state, wave_map, settings)
+
+        if rotor is None:
             return 0.0
 
-        # Full strength in a flat core, fading only towards the edges.
-        along_fade = 1.0 - self.smoothstep(
-            (abs(along) / half_length - WAVE_ZONE_CORE_ALONG_FRACTION)
-            / (1.0 - WAVE_ZONE_CORE_ALONG_FRACTION)
+        return rotor["factor"] * rotor["strength"] * rotor["height_factor"]
+
+    def update_rotor_turbulence(self, settings, elapsed_seconds):
+        """Sharp, irregular jolts in normal force, path force and roll."""
+        rate = elapsed_seconds / 0.7
+        self.rotor_level += (self.rotor_target - self.rotor_level) * min(
+            1.0,
+            rate,
         )
-        cross_fade = math.cos(
-            0.5
-            * math.pi
-            * max(
-                0.0,
-                (abs(cross) / half_width - WAVE_ZONE_CORE_CROSS_FRACTION)
-                / (1.0 - WAVE_ZONE_CORE_CROSS_FRACTION),
-            )
+        self.rotor_active = self.rotor_target > 0.05
+
+        if self.rotor_level < 0.001:
+            self.rotor_level = 0.0
+            self.last_rotor_normal_force_n = 0.0
+            self.last_rotor_axial_force_n = 0.0
+            self.last_rotor_roll_moment_nm = 0.0
+            return
+
+        amount = self.rotor_level * settings.wave_rotor_turbulence
+        gust_n = (
+            WAVE_ROTOR_GUST_PEAK_MPS
+            * settings.wave_force_per_mps_n
+            * amount
+        )
+        self.last_rotor_normal_force_n = (
+            gust_n * self.gust_vertical.step(elapsed_seconds)
+        )
+        # Airspeed jumps: path force follows the vertical jolts loosely.
+        self.last_rotor_axial_force_n = (
+            0.4 * gust_n * self.gust_axial.step(elapsed_seconds)
+        )
+        self.last_rotor_roll_moment_nm = (
+            0.6
+            * settings.force_maximum_roll_moment_nm
+            * amount
+            * self.gust_roll.step(elapsed_seconds)
         )
 
-        return along_fade * cross_fade
+    def zone_containment_factor(self, zone, aircraft_state):
+        return zone_containment_factor(zone)
 
     def climb_factor(self, vertical_speed_fpm, settings):
         cutoff_fpm = float(
@@ -692,10 +799,14 @@ class ForceBackend:
     def apply_forces(self):
         try:
             total_normal_n = (
-                self.last_normal_force_n + self.last_wave_normal_force_n
+                self.last_normal_force_n
+                + self.last_wave_normal_force_n
+                + self.last_rotor_normal_force_n
             )
             total_axial_n = (
-                self.last_axial_force_n + self.last_wave_axial_force_n
+                self.last_axial_force_n
+                + self.last_wave_axial_force_n
+                + self.last_rotor_axial_force_n
             )
             xp.setDataf(
                 self.normal_force_dataref,
@@ -708,7 +819,8 @@ class ForceBackend:
             xp.setDataf(
                 self.roll_moment_dataref,
                 xp.getDataf(self.roll_moment_dataref)
-                + self.last_roll_moment_nm,
+                + self.last_roll_moment_nm
+                + self.last_rotor_roll_moment_nm,
             )
         except Exception as error:
             self.clear_applied_state()
@@ -775,6 +887,12 @@ class ForceBackend:
         self.last_roll_moment_nm = 0.0
         self.last_wave_normal_force_n = 0.0
         self.last_wave_axial_force_n = 0.0
+        self.last_rotor_normal_force_n = 0.0
+        self.last_rotor_axial_force_n = 0.0
+        self.last_rotor_roll_moment_nm = 0.0
+        self.rotor_target = 0.0
+        self.rotor_level = 0.0
+        self.rotor_active = False
         self.active_candidate_key = None
         self.active_effect = "None"
         self.active_candidate_strength_mps = 0.0

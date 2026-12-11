@@ -4,7 +4,24 @@ import hashlib
 import math
 
 from .constants import (
+    CLOUD_LIFECYCLE_DECAY_SECONDS,
+    CLOUD_LIFECYCLE_DORMANT_FLOOR,
+    CLOUD_LIFECYCLE_DORMANT_SECONDS,
+    CLOUD_LIFECYCLE_GROW_SECONDS,
+    CLOUD_LIFECYCLE_MATURE_SECONDS,
+    CLOUD_LIFECYCLE_PULSE_DEPTH,
+    CLOUD_SHADE_FULL_OPACITY_DEPTH_M,
+    CLOUD_SHADE_LAG_SAMPLES,
+    CLOUD_SHADE_MAX_OFFSET_M,
+    CLOUD_SHADE_MAX_SUPPRESSION,
+    CLOUD_SHADE_MIN_ELEVATION_DEGREES,
+    CLOUD_SHADE_RECOVERY_SECONDS,
+    CLOUD_WINDWARD_BIAS,
+    CLOUD_WINDWARD_FULL_WIND_MPS,
+    CLOUD_WINDWARD_MIN_WIND_MPS,
+    CLOUD_WINDWARD_PROBE_DISTANCE_M,
     CLOUD_THERMAL_CORE_EDGE_FADE_FRACTION,
+    CLOUD_THERMAL_COVERAGE_RATE,
     CLOUD_THERMAL_CORE_RADIUS_MAX_M,
     CLOUD_THERMAL_CORE_RADIUS_MIN_M,
     CLOUD_THERMAL_FULL_CELL_COVER,
@@ -178,6 +195,15 @@ class ThermalMap:
         self._cloud_derive_seconds = CLOUD_THERMAL_REDERIVE_INTERVAL_SECONDS
         self._cloud_origin = None
         self._source_change_seconds = 0.0
+        # Frame that moves with the cloud wind, so a drifting cloud keeps
+        # its cells and therefore its identity.
+        self._advect_east_m = 0.0
+        self._advect_north_m = 0.0
+        self._cloud_cells = {}
+        self._cloud_offsets = {}
+        self._next_cloud_id = 0
+        self._pulse_offsets = {}
+        self._terrain_refresh_seconds = 0.0
 
     def update(
         self,
@@ -191,7 +217,11 @@ class ThermalMap:
         cloud_radar=None,
     ):
         self.lifecycle_elapsed_seconds += max(0.0, elapsed_seconds)
+        wind_east, wind_north = self._cloud_motion(weather_state)
+        self._advect_east_m += wind_east * max(0.0, elapsed_seconds)
+        self._advect_north_m += wind_north * max(0.0, elapsed_seconds)
         self._cloud_derive_seconds += max(0.0, elapsed_seconds)
+        self._terrain_refresh_seconds += max(0.0, elapsed_seconds)
 
         if self._reference_latitude_degrees is None:
             self._reference_latitude_degrees = latitude_degrees
@@ -254,6 +284,11 @@ class ThermalMap:
             )
 
         if self.source != "cloud":
+            self._refresh_terrain_candidates(
+                weather_state,
+                settings,
+                cloud_radar,
+            )
             self.candidates = [
                 candidate
                 for candidate in self.candidates
@@ -482,10 +517,11 @@ class ThermalMap:
             if distance_to_aircraft > self.CANDIDATE_RETENTION_RADIUS_M:
                 continue
 
-            quality, detail = self._placement_quality(
+            quality, detail = self._shaded_quality(
                 cell,
+                *self._placement_quality(cell, weather, settings),
                 weather,
-                settings,
+                cloud_radar,
             )
 
             candidate = self._make_candidate(
@@ -517,10 +553,11 @@ class ThermalMap:
             ):
                 continue
 
-            quality, detail = self._placement_quality(
+            quality, detail = self._shaded_quality(
                 cell,
+                *self._placement_quality(cell, weather, settings),
                 weather,
-                settings,
+                cloud_radar,
             )
             scored.append((quality, key, cell, detail))
 
@@ -573,6 +610,72 @@ class ThermalMap:
             )
 
         self.candidates = selected
+
+    def _refresh_terrain_candidates(self, weather, settings, cloud_radar):
+        """Keep terrain thermals current between scans.
+
+        Selection runs once per scan, so without this the lifecycle and
+        the cloud shade on a thermal stay as they were at that moment.
+        """
+        due = (
+            self._terrain_refresh_seconds
+            >= CLOUD_THERMAL_REDERIVE_INTERVAL_SECONDS
+        )
+
+        if due:
+            self._terrain_refresh_seconds = 0.0
+
+        for candidate in self.candidates:
+            phase, factor, seconds = self._lifecycle_for_key(candidate["key"])
+            candidate["lifecycle_phase"] = phase
+            candidate["lifecycle_factor"] = factor
+            candidate["lifecycle_seconds"] = seconds
+            cell = self.opportunity_cells.get(candidate["key"])
+
+            if not due or cell is None or cell["sample"] is None:
+                continue
+
+            quality, detail = self._shaded_quality(
+                cell,
+                *self._placement_quality(cell, weather, settings),
+                weather,
+                cloud_radar,
+            )
+            candidate["placement_quality"] = quality
+            candidate["placement_detail"] = detail
+
+    def _shaded_quality(self, cell, quality, detail, weather, cloud_radar):
+        """Thin out terrain thermals on ground that cloud shadow cooled."""
+        layers = [
+            layer
+            for layer in getattr(weather, "cloud_layers", None) or []
+            if layer.get("type") != "Cirrus"
+            and layer.get("base_msl_m") is not None
+        ]
+
+        if not layers:
+            return quality, detail
+
+        base_agl_m = min(layer["base_msl_m"] for layer in layers) - getattr(
+            weather,
+            "ground_msl_m",
+            0.0,
+        )
+        shade = self._ground_shade(
+            cell["east_m"],
+            cell["north_m"],
+            max(0.0, base_agl_m),
+            weather,
+            cloud_radar,
+        )
+
+        if shade <= 0.0:
+            return quality, detail
+
+        return (
+            quality * (1.0 - (CLOUD_SHADE_MAX_SUPPRESSION * shade)),
+            f"{detail}; cloud shade {shade * 100:.0f}%",
+        )
 
     def _rained_on(self, latitude, longitude, cloud_radar):
         """Radar shows rain here; the air under a rain shaft sinks."""
@@ -750,22 +853,37 @@ class ThermalMap:
         center_x = int(round(aircraft_east / spacing))
         center_y = int(round(aircraft_north / spacing))
         ground_msl_m = getattr(weather, "ground_msl_m", 0.0)
-        cores = []
+        points = {}
 
         for x_index in range(center_x - reach, center_x + reach + 1):
             for y_index in range(center_y - reach, center_y + reach + 1):
-                core = self._core_at_placement_cell(
+                point = self._placement_point(
                     x_index,
                     y_index,
                     spacing,
-                    ground_msl_m,
                     weather,
                     settings,
                     cloud_radar,
                 )
 
-                if core is not None:
-                    cores.append(core)
+                if point is not None:
+                    points[(x_index, y_index)] = point
+
+        cloud_ids = self._assign_cloud_ids(points, spacing)
+        cores = []
+
+        for index, point in points.items():
+            core = self._core_at_placement_point(
+                point,
+                cloud_ids[index],
+                ground_msl_m,
+                weather,
+                settings,
+                cloud_radar,
+            )
+
+            if core is not None:
+                cores.append(core)
 
         cores.sort(
             key=lambda core: math.hypot(
@@ -793,12 +911,11 @@ class ThermalMap:
 
         self.candidates = selected
 
-    def _core_at_placement_cell(
+    def _placement_point(
         self,
         x_index,
         y_index,
         spacing,
-        ground_msl_m,
         weather,
         settings,
         cloud_radar,
@@ -822,19 +939,65 @@ class ThermalMap:
         if signature is None:
             return None
 
+        return {
+            "key": key,
+            "east_m": east_m,
+            "north_m": north_m,
+            "sample": sample,
+            "signature": signature,
+        }
+
+    def _core_at_placement_point(
+        self,
+        point,
+        cloud_id,
+        ground_msl_m,
+        weather,
+        settings,
+        cloud_radar,
+    ):
+        key = point["key"]
+        east_m = point["east_m"]
+        north_m = point["north_m"]
+        sample = point["sample"]
+        signature = point["signature"]
+
         # Whether a cumulus works follows its depth; a small one
         # is not a failed big one.
         workability = (
             0.55 + (0.45 * signature["depth_factor"])
         ) * signature["type_factor"]
+        windward = self._windward_bias(
+            east_m,
+            north_m,
+            weather,
+            cloud_radar,
+        )
+        # The thermal starts on the ground upwind of the cloud base.
+        drift_east_m, drift_north_m, _, _ = self._drift_offset(
+            ground_msl_m,
+            ground_msl_m + signature["base_agl_m"],
+            weather,
+        )
+        shade = self._ground_shade(
+            east_m - drift_east_m,
+            north_m - drift_north_m,
+            signature["base_agl_m"],
+            weather,
+            cloud_radar,
+        )
+        sun_weight = 1.0 - (CLOUD_SHADE_MAX_SUPPRESSION * shade)
 
         if (
             self._hash01(key, "works")
-            > settings.cloud_thermal_frequency * workability
+            > self._keep_chance(settings.cloud_thermal_coverage)
+            * workability
+            * windward
+            * sun_weight
         ):
             return None
 
-        return self._make_cloud_candidate(
+        candidate = self._make_cloud_candidate(
             key,
             sample,
             signature,
@@ -844,6 +1007,262 @@ class ThermalMap:
             signature["top_agl_m"],
             weather,
             settings,
+        )
+        candidate["cloud_id"] = cloud_id
+        candidate["surface_heat_factor"] = sun_weight
+        candidate["surface_heat_detail"] = (
+            f"Cloud-marked thermal; ground shade {shade * 100:.0f}%, "
+            f"windward weight {windward:.2f}"
+        )
+        self._refresh_cloud_lifecycle(candidate)
+        return candidate
+
+    def _keep_chance(self, coverage):
+        """Chance to keep a grid point so cores cover `coverage` of a cloud.
+
+        Zero coverage keeps nothing and full coverage keeps every point.
+        """
+        coverage = max(0.0, min(1.0, coverage))
+        full = 1.0 - math.exp(-CLOUD_THERMAL_COVERAGE_RATE)
+
+        return -math.log(1.0 - (coverage * full)) / CLOUD_THERMAL_COVERAGE_RATE
+
+    # Cloud shadow, wind and lifecycle ------------------------------------
+
+    def _cloud_motion(self, weather):
+        """Velocity (east, north) m/s clouds are carried at."""
+        if weather is None or not getattr(weather, "available", False):
+            return 0.0, 0.0
+
+        bearing = math.radians(
+            (weather.wind_direction_degrees + 180.0) % 360.0
+        )
+        return (
+            weather.wind_speed_mps * math.sin(bearing),
+            weather.wind_speed_mps * math.cos(bearing),
+        )
+
+    def _cloud_opacity(self, sample):
+        """How much of the sun a radar sample blocks, 0 to 1."""
+        if sample is None:
+            return 0.0
+
+        depth_m = max(0.0, sample["top_msl_m"] - sample["base_msl_m"])
+        return min(
+            1.0,
+            sample["cloud_ratio"] / CLOUD_THERMAL_FULL_CELL_COVER,
+        ) * self._smoothstep(depth_m / CLOUD_SHADE_FULL_OPACITY_DEPTH_M)
+
+    def _ground_shade(
+        self,
+        east_m,
+        north_m,
+        base_agl_m,
+        weather,
+        cloud_radar,
+    ):
+        """How cool the ground is from cloud shadow, 0 (warm) to 1.
+
+        The shadow falls away from the sun, so the cloud that shades a
+        point is toward the sun from it. Clouds move with the wind, so
+        ground shaded a few minutes ago lies under where the cloud is
+        now, upwind of it; it has not warmed up yet and counts less the
+        longer ago it was shaded.
+        """
+        if (
+            cloud_radar is None
+            or not cloud_radar.available
+            or base_agl_m is None
+            or not getattr(weather, "solar_available", False)
+            or weather.solar_elevation_degrees is None
+            or weather.solar_azimuth_degrees is None
+        ):
+            return 0.0
+
+        elevation = max(
+            weather.solar_elevation_degrees,
+            CLOUD_SHADE_MIN_ELEVATION_DEGREES,
+        )
+        offset_m = min(
+            CLOUD_SHADE_MAX_OFFSET_M,
+            base_agl_m / math.tan(math.radians(elevation)),
+        )
+        azimuth = math.radians(weather.solar_azimuth_degrees)
+        cloud_east_m = east_m + (offset_m * math.sin(azimuth))
+        cloud_north_m = north_m + (offset_m * math.cos(azimuth))
+        wind_east, wind_north = self._cloud_motion(weather)
+        shade = 0.0
+
+        for index in range(CLOUD_SHADE_LAG_SAMPLES):
+            seconds_ago = (
+                CLOUD_SHADE_RECOVERY_SECONDS
+                * index
+                / CLOUD_SHADE_LAG_SAMPLES
+            )
+            remaining = 1.0 - (seconds_ago / CLOUD_SHADE_RECOVERY_SECONDS)
+            latitude, longitude = self._to_world_coordinates(
+                cloud_east_m + (wind_east * seconds_ago),
+                cloud_north_m + (wind_north * seconds_ago),
+            )
+            shade = max(
+                shade,
+                remaining
+                * self._cloud_opacity(
+                    cloud_radar.sample_at(latitude, longitude)
+                ),
+            )
+
+        return shade
+
+    def _windward_bias(self, east_m, north_m, weather, cloud_radar):
+        """Weight above 1 at a cloud's windward edge, below 1 at its lee.
+
+        Zero in light wind: thermals tilt downwind, so only in a strong
+        wind do those under the upwind edge feed the cloud.
+        """
+        if weather is None or not getattr(weather, "available", False):
+            return 1.0
+
+        strength = self._smoothstep(
+            (weather.wind_speed_mps - CLOUD_WINDWARD_MIN_WIND_MPS)
+            / (CLOUD_WINDWARD_FULL_WIND_MPS - CLOUD_WINDWARD_MIN_WIND_MPS)
+        )
+
+        if strength <= 0.0:
+            return 1.0
+
+        wind_east, wind_north = self._cloud_motion(weather)
+        speed = math.hypot(wind_east, wind_north)
+
+        if speed <= 0.0:
+            return 1.0
+
+        step_east = wind_east / speed * CLOUD_WINDWARD_PROBE_DISTANCE_M
+        step_north = wind_north / speed * CLOUD_WINDWARD_PROBE_DISTANCE_M
+        covers = []
+
+        for sign in (1.0, -1.0):
+            latitude, longitude = self._to_world_coordinates(
+                east_m + (sign * step_east),
+                north_m + (sign * step_north),
+            )
+            sample = cloud_radar.sample_at(latitude, longitude)
+            covers.append(
+                0.0
+                if sample is None
+                else min(
+                    1.0,
+                    sample["cloud_ratio"] / CLOUD_THERMAL_FULL_CELL_COVER,
+                )
+            )
+
+        downwind, upwind = covers
+        return 1.0 + (CLOUD_WINDWARD_BIAS * strength * (downwind - upwind))
+
+    def _assign_cloud_ids(self, points, spacing):
+        """Group connected cloud points into clouds that keep their identity.
+
+        Radar carries no cloud identity. Points are grouped by
+        adjacency, and a group inherits the id of the earlier cloud that
+        occupied most of the same cells in the wind-carried frame.
+        """
+        now = self.lifecycle_elapsed_seconds
+        seen = set()
+        groups = []
+
+        for start in points:
+            if start in seen:
+                continue
+
+            seen.add(start)
+            group = []
+            pending = [start]
+
+            while pending:
+                index = pending.pop()
+                group.append(index)
+
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        neighbour = (index[0] + dx, index[1] + dy)
+
+                        if neighbour in points and neighbour not in seen:
+                            seen.add(neighbour)
+                            pending.append(neighbour)
+
+            groups.append(group)
+
+        groups.sort(key=len, reverse=True)
+        assigned = {}
+        claimed = set()
+        cell_of = {}
+
+        for group in groups:
+            votes = {}
+
+            for index in group:
+                point = points[index]
+                cell = (
+                    round((point["east_m"] - self._advect_east_m) / spacing),
+                    round(
+                        (point["north_m"] - self._advect_north_m) / spacing
+                    ),
+                )
+                cell_of[index] = cell
+                entry = self._cloud_cells.get(cell)
+
+                if entry is not None and entry[0] not in claimed:
+                    votes[entry[0]] = votes.get(entry[0], 0) + 1
+
+            if votes:
+                cloud_id = max(votes, key=votes.get)
+            else:
+                cloud_id = self._next_cloud_id
+                self._next_cloud_id += 1
+                self._cloud_offsets[cloud_id] = self._hash01(
+                    str(cloud_id),
+                    "cloud-life",
+                ) * (
+                    CLOUD_LIFECYCLE_GROW_SECONDS
+                    + CLOUD_LIFECYCLE_MATURE_SECONDS
+                    + CLOUD_LIFECYCLE_DECAY_SECONDS
+                    + CLOUD_LIFECYCLE_DORMANT_SECONDS
+                )
+
+            claimed.add(cloud_id)
+
+            for index in group:
+                assigned[index] = cloud_id
+                self._cloud_cells[cell_of[index]] = (cloud_id, now)
+
+        self._cloud_cells = {
+            cell: entry
+            for cell, entry in self._cloud_cells.items()
+            if now - entry[1] <= CLOUD_SHADE_RECOVERY_SECONDS
+        }
+        return assigned
+
+    def _refresh_cloud_lifecycle(self, candidate):
+        """Set a cloud thermal's state from its cloud's lifecycle.
+
+        The cloud sets the level; each thermal pulses a little below it.
+        """
+        offset = self._cloud_offsets.get(candidate.get("cloud_id"), 0.0)
+        phase, level, seconds = self._cycle_state(
+            self.lifecycle_elapsed_seconds + offset,
+            CLOUD_LIFECYCLE_GROW_SECONDS,
+            CLOUD_LIFECYCLE_MATURE_SECONDS,
+            CLOUD_LIFECYCLE_DECAY_SECONDS,
+            CLOUD_LIFECYCLE_DORMANT_SECONDS,
+        )
+        level = CLOUD_LIFECYCLE_DORMANT_FLOOR + (
+            (1.0 - CLOUD_LIFECYCLE_DORMANT_FLOOR) * level
+        )
+        _, pulse, _ = self._lifecycle_for_key(candidate["key"])
+        candidate["lifecycle_phase"] = phase
+        candidate["lifecycle_seconds"] = seconds
+        candidate["lifecycle_factor"] = level * (
+            1.0 - (CLOUD_LIFECYCLE_PULSE_DEPTH * (1.0 - pulse))
         )
 
     def _cloud_layer(self, cell, weather):
@@ -1658,6 +2077,9 @@ class ThermalMap:
         ceiling_agl_m = self._calculate_thermal_ceiling_agl(weather)
 
         for candidate in self.candidates:
+            if candidate.get("cloud_sourced", False):
+                self._refresh_cloud_lifecycle(candidate)
+
             # A cloud-marked thermal tops out at the top of its own
             # cloud, which the radar measured per cell; the region-wide
             # estimate must not overwrite it.
@@ -1942,49 +2364,54 @@ class ThermalMap:
             + THERMAL_LIFECYCLE_DECAY_SECONDS
             + THERMAL_LIFECYCLE_DORMANT_SECONDS
         )
-        offset = (
-            int.from_bytes(
-                hashlib.sha256(
-                    f"updraft-thermal-life-v1:{key}".encode()
-                ).digest()[:8],
-                "big",
+        offset = self._pulse_offsets.get(key)
+
+        if offset is None:
+            offset = (
+                int.from_bytes(
+                    hashlib.sha256(
+                        f"updraft-thermal-life-v1:{key}".encode()
+                    ).digest()[:8],
+                    "big",
+                )
+                / 0xFFFFFFFFFFFFFFFF
+                * cycle
             )
-            / 0xFFFFFFFFFFFFFFFF
-            * cycle
+
+            if len(self._pulse_offsets) > 20000:
+                self._pulse_offsets.clear()
+
+            self._pulse_offsets[key] = offset
+
+        return self._cycle_state(
+            self.lifecycle_elapsed_seconds + offset,
+            THERMAL_LIFECYCLE_GROW_SECONDS,
+            THERMAL_LIFECYCLE_MATURE_SECONDS,
+            THERMAL_LIFECYCLE_DECAY_SECONDS,
+            THERMAL_LIFECYCLE_DORMANT_SECONDS,
         )
-        position = (self.lifecycle_elapsed_seconds + offset) % cycle
 
-        if position < THERMAL_LIFECYCLE_GROW_SECONDS:
-            return (
-                "Growing",
-                self._smoothstep(
-                    position / THERMAL_LIFECYCLE_GROW_SECONDS
-                ),
-                position,
-            )
+    def _cycle_state(self, time_seconds, grow, mature, decay, dormant):
+        position = time_seconds % (grow + mature + decay + dormant)
 
-        position -= THERMAL_LIFECYCLE_GROW_SECONDS
+        if position < grow:
+            return "Growing", self._smoothstep(position / grow), position
 
-        if position < THERMAL_LIFECYCLE_MATURE_SECONDS:
+        position -= grow
+
+        if position < mature:
             return "Mature", 1.0, position
 
-        position -= THERMAL_LIFECYCLE_MATURE_SECONDS
+        position -= mature
 
-        if position < THERMAL_LIFECYCLE_DECAY_SECONDS:
+        if position < decay:
             return (
                 "Decaying",
-                1.0
-                - self._smoothstep(
-                    position / THERMAL_LIFECYCLE_DECAY_SECONDS
-                ),
+                1.0 - self._smoothstep(position / decay),
                 position,
             )
 
-        return (
-            "Dormant",
-            0.0,
-            position - THERMAL_LIFECYCLE_DECAY_SECONDS,
-        )
+        return "Dormant", 0.0, position - decay
 
     def _smoothstep(self, value):
         value = max(0.0, min(1.0, value))

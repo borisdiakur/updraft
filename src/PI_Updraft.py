@@ -262,6 +262,10 @@ class PythonInterface:
                 xp.getDataf(self.true_heading_dataref) % 360.0
             )
 
+        # A paused sim freezes the world, so every subsystem waits too.
+        if self.aircraft_state.paused:
+            return AIRCRAFT_UPDATE_INTERVAL_SECONDS
+
         self.run_step(
             "weather state",
             self.weather_state.update_if_due,
@@ -287,30 +291,29 @@ class PythonInterface:
             elapsed_since_last_call,
         )
 
-        if not self.aircraft_state.paused:
-            self.run_step(
-                "thermal map",
-                self.thermal_map.update,
-                self.aircraft_state.latitude,
-                self.aircraft_state.longitude,
-                self.aircraft_state.altitude_msl_m,
-                self.terrain_state,
-                self.weather_state,
-                self.settings,
-                elapsed_since_last_call,
-                self.cloud_radar,
-            )
-            self.run_step(
-                "wave map",
-                self.wave_map.update,
-                self.aircraft_state.latitude,
-                self.aircraft_state.longitude,
-                self.aircraft_state.altitude_msl_m,
-                self.aircraft_state.agl_m,
-                self.terrain_state,
-                self.weather_state,
-                elapsed_since_last_call,
-            )
+        self.run_step(
+            "thermal map",
+            self.thermal_map.update,
+            self.aircraft_state.latitude,
+            self.aircraft_state.longitude,
+            self.aircraft_state.altitude_msl_m,
+            self.terrain_state,
+            self.weather_state,
+            self.settings,
+            elapsed_since_last_call,
+            self.cloud_radar,
+        )
+        self.run_step(
+            "wave map",
+            self.wave_map.update,
+            self.aircraft_state.latitude,
+            self.aircraft_state.longitude,
+            self.aircraft_state.altitude_msl_m,
+            self.aircraft_state.agl_m,
+            self.terrain_state,
+            self.weather_state,
+            elapsed_since_last_call,
+        )
 
         self.run_step(
             "thermal datarefs",

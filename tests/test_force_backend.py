@@ -71,6 +71,72 @@ def make_candidate(**overrides):
     return cand
 
 
+def make_rotor_wave_map(**zone_overrides):
+    zone = {
+        "kind": "Rotor",
+        "strength": 1.0,
+        "center_relative_east_m": 0.0,
+        "center_relative_north_m": 0.0,
+        "bearing_degrees": 0.0,
+        "wind_east": 1.0,
+        "wind_north": 0.0,
+        "half_length_m": 3000.0,
+        "half_width_m": 600.0,
+    }
+    zone.update(zone_overrides)
+    return types.SimpleNamespace(
+        environment_eligible=True,
+        altitude_factor=1.0,
+        wave_bands=[],
+        rotor_zones=[zone],
+    )
+
+
+class TestRotor(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch("updraft.force_backend.xp", FakeXP())
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.backend = ForceBackend()
+        self.backend.find_datarefs()
+        self.settings = Settings()
+        self.tmap = types.SimpleNamespace(candidates=[])
+
+    def run_rotor(self, wmap, seconds=3.0):
+        forces = []
+        for _ in range(int(seconds / 0.05)):
+            self.backend.update(make_aircraft(), self.tmap, wmap, self.settings, 0.05)
+            forces.append(self.backend.last_rotor_normal_force_n)
+        return forces
+
+    def test_upwind_side_lifts_and_downwind_side_sinks(self):
+        # Glider at origin; zone centre east (downwind) of it = glider upwind.
+        self.settings.wave_rotor_turbulence = 0.0
+        self.run_rotor(make_rotor_wave_map(center_relative_east_m=300.0), 5.0)
+        self.assertEqual(self.backend.wave_active_zone_kind, "Rotor")
+        self.assertGreater(self.backend.wave_active_strength_mps, 0.0)
+
+        self.run_rotor(make_rotor_wave_map(center_relative_east_m=-300.0), 5.0)
+        self.assertLess(self.backend.wave_active_strength_mps, 0.0)
+
+    def test_turbulence_is_irregular_and_off_outside_the_rotor(self):
+        wmap = make_rotor_wave_map()
+        forces = self.run_rotor(wmap, 5.0)
+        self.assertTrue(self.backend.rotor_active)
+        self.assertGreater(max(forces), 100.0)
+        self.assertLess(min(forces), -100.0)
+
+        far = make_rotor_wave_map(center_relative_east_m=20000.0)
+        self.run_rotor(far, 5.0)
+        self.assertFalse(self.backend.rotor_active)
+        self.assertEqual(self.backend.last_rotor_normal_force_n, 0.0)
+
+    def test_turbulence_setting_zero_gives_no_jolts(self):
+        self.settings.wave_rotor_turbulence = 0.0
+        forces = self.run_rotor(make_rotor_wave_map(), 3.0)
+        self.assertEqual(max(abs(f) for f in forces), 0.0)
+
+
 class TestForceBackend(unittest.TestCase):
     def setUp(self):
         self.fake_xp = FakeXP()
@@ -84,7 +150,7 @@ class TestForceBackend(unittest.TestCase):
 
     def test_safety_gates_suspend_forces(self):
         tmap = types.SimpleNamespace(candidates=[make_candidate()])
-        wmap = types.SimpleNamespace(environment_eligible=False, wave_bands=[], rotor_zone=None)
+        wmap = types.SimpleNamespace(environment_eligible=False, wave_bands=[], rotor_zones=[])
 
         for ac_overrides, setting_overrides in (
             ({"paused": True}, {}),
@@ -106,7 +172,7 @@ class TestForceBackend(unittest.TestCase):
             environment_eligible=False,
             environment_message="gate closed",
             wave_bands=[],
-            rotor_zone=None,
+            rotor_zones=[],
         )
 
         self.backend.update(make_aircraft(vertical_speed_fpm=0.0), tmap, wmap, self.settings, 0.1)
@@ -171,7 +237,7 @@ class TestForceBackend(unittest.TestCase):
                     "half_width_m": 1000.0,
                 }
             ],
-            rotor_zone=None,
+            rotor_zones=[],
         )
 
         for _ in range(5):
@@ -212,7 +278,7 @@ class TestForceBackend(unittest.TestCase):
                     "half_width_m": 1000.0,
                 }
             ],
-            rotor_zone=None,
+            rotor_zones=[],
         )
         self.backend.update(ac, tmap, wmap, self.settings, 0.05)
         self.assertEqual(self.backend.active_effect, "Roll calibration")

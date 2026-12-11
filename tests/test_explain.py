@@ -34,7 +34,13 @@ def thermals(candidates, cloud=None, settings=None, agl_m=800.0):
     )
 
 
-def waves(sources, wind_speed=12.0, eligible=True, message="steady"):
+def waves(
+    sources,
+    wind_speed=12.0,
+    eligible=True,
+    message="steady",
+    force_backend=None,
+):
     return explain_waves(
         Settings(),
         types.SimpleNamespace(
@@ -47,6 +53,7 @@ def waves(sources, wind_speed=12.0, eligible=True, message="steady"):
             wind_speed_mps=wind_speed,
             altitude_factor=1.0,
         ),
+        force_backend,
     )
 
 
@@ -92,8 +99,26 @@ class TestExplainWaves(unittest.TestCase):
         item.update(overrides)
         return item
 
-    def test_active_wave(self):
-        self.assertEqual(waves([self.source()])[0][0], "ok")
+    def test_active_wave_without_backend_state_is_neutral(self):
+        self.assertEqual(waves([self.source()])[0][0], "info")
+
+    def position(self, kind, strength=0.0, rotor_active=False):
+        backend = types.SimpleNamespace(
+            wave_active_zone_kind=kind,
+            wave_active_strength_mps=strength,
+            rotor_active=rotor_active,
+        )
+        return waves([self.source()], force_backend=backend)[0]
+
+    def test_says_where_the_glider_is_in_the_wave(self):
+        level, text = self.position("Lift", 2.5)
+        self.assertEqual((level, text[:12]), ("ok", "In wave lift"))
+        level, text = self.position("Sink", -2.5)
+        self.assertEqual((level, text[:12]), ("bad", "In wave sink"))
+        level, text = self.position("Rotor", -0.5)
+        self.assertEqual((level, text[:8]), ("warn", "In rotor"))
+        self.assertEqual(self.position("None", rotor_active=True)[1][:8], "In rotor")
+        self.assertIn("between", self.position("None")[1])
 
     def test_wrong_wind_angle(self):
         lines = waves([self.source(wind_eligible=False, crosswind_angle_degrees=20.0)])

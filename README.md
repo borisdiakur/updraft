@@ -7,7 +7,7 @@ An X-Plane 12 plugin for glider soaring assistance, modeling convective thermals
 - **Cloud-marked thermals (X-Plane Weather Radar)**: Reads X-Plane 12's `RADR` UDP weather radar stream to place thermals beneath real convective clouds, scaled by cloud depth, base height, sun elevation, temperature, sky transmission, and wind drift.
 - **Procedural blue thermals (fallback)**: When no suitable cumulus is present (or radar data is unavailable), places deterministic thermals using terrain slope, solar azimuth/elevation, and procedural microclimate noise.
 - **Smooth thermal physics**: Gaussian core lift with smooth edge fade, outer sink rings (with sink cancellation where cloud streets/cores enclose the glider), wing-span roll moments when clipping thermal edges, and a climb-rate safety limiter.
-- **Mountain lee waves & lenticular clouds**: Scans regional terrain downwind of ridges, checks wind steadiness and crosswind alignment, generates alternating lift/sink wave bands and an optional first-wave rotor sink zone, and can render 3D particle lenticular clouds downwind of active ridges.
+- **Mountain lee waves & lenticular clouds**: Scans regional terrain downwind of ridges, checks wind steadiness and crosswind alignment, generates alternating lift/sink wave bands and optional turbulent rotor zones (lift upwind, sink downwind) under each wave crest, and can render 3D particle lenticular clouds downwind of active ridges.
 - **Diagnostic radar & control panel**: In-sim ImGui window showing a heading-up map with wind barb, radar cloud overlay, thermal cores/sink rings/drift lines, wave scan progress, lee-wave bands, live force readouts, and calibration controls.
 
 ---
@@ -68,7 +68,7 @@ An X-Plane 12 plugin for glider soaring assistance, modeling convective thermals
 
 - **Open the control window**: Go to **Plugins → Updraft → Open Updraft Control**, or bind a key/joystick button to the command `updraft/toggle_control_window` (*"Updraft: Toggle control window"*).
 - **Thermals**: Enabled by default (`Master enable` and `Enable candidate thermal force`). Adjust core lift maximum, cloud thermal multiplier, working cloud fraction, and thunderstorm modeling under **Settings**.
-- **Lee Waves & Lenticular Clouds**: Enabled by default (`Enable wave force`, `Enable first-wave rotor sink zone`, and `Show clouds for eligible lee waves` under **Settings**); forces only engage when flying near ridges in steady crosswinds.
+- **Lee Waves & Lenticular Clouds**: Enabled by default (`Enable wave force`, `Rotor zones under each wave`, `Rotor turbulence`, and `Show clouds for eligible lee waves` under **Settings**); forces only engage when flying near ridges in steady crosswinds.
 - **Persistence**: Settings are saved to `<X-Plane 12>/Resources/plugins/PythonPlugins/Updraft_settings.json` when the plugin stops/disables or when you click **Save settings**.
 - **Safety Gates**: All plugin forces are automatically suspended when the simulator is paused, in replay mode, or below `force_minimum_agl_m` (default `50 m` AGL). Thermal climb boost is smoothly tapered off by the climb safety limiter (default `900 fpm` cutoff).
 
