@@ -559,3 +559,64 @@ class TestPythonInterface(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLiftHeatDisplay(unittest.TestCase):
+    def inputs(self):
+        thermal = {
+            "status": "Eligible",
+            "relative_east_m": 2500.0,
+            "relative_north_m": 0.0,
+            "core_radius_m": 400.0,
+            "sink_ring_inner_radius_m": 540.0,
+            "sink_ring_outer_radius_m": 900.0,
+            "lifecycle_factor": 1.0,
+            "thermal_height_agl_m": 100.0,
+            "max_height_agl_m": 2000.0,
+        }
+        return (
+            types.SimpleNamespace(candidates=[thermal]),
+            types.SimpleNamespace(wave_bands=[], rotor_zones=[], altitude_factor=1.0),
+            Settings(),
+            types.SimpleNamespace(agl_m=500.0),
+        )
+
+    def draw(self, dev_mode):
+        panel = ControlPanel()
+        panel.dev_mode = dev_mode
+        fake_imgui = mock.MagicMock()
+        draw_list = mock.MagicMock()
+        thermal_map, wave_map, settings, aircraft = self.inputs()
+
+        with mock.patch("updraft.ui.imgui", fake_imgui):
+            if dev_mode:
+                panel.draw_thermal_candidates(
+                    draw_list, 0.0, 0.0, 444.0, 222.0, 222.0, 0.05,
+                    thermal_map, 0.0, 0,
+                )
+            else:
+                panel.draw_lift_heat(
+                    draw_list, 222.0, 222.0, 0.05, thermal_map, wave_map,
+                    settings, aircraft, 0.0,
+                )
+
+        return draw_list, fake_imgui
+
+    def test_heat_view_draws_cells_not_circles_or_labels(self):
+        draw_list, _ = self.draw(False)
+        self.assertTrue(draw_list.add_quad_filled.called)
+        draw_list.add_circle.assert_not_called()
+        draw_list.add_text.assert_not_called()
+
+    def test_lift_is_warm_and_sink_is_blue(self):
+        panel = ControlPanel()
+        self.assertEqual(panel.lift_heat_colour(0.0), (1.0, 0.9, 0.25))
+        warm = panel.lift_heat_colour(1.0)
+        self.assertGreater(warm[0], 0.9)
+        self.assertLess(warm[2], 0.2)
+        self.assertGreater(panel.SINK_HEAT_COLOUR[2], panel.SINK_HEAT_COLOUR[0])
+
+    def test_developer_view_keeps_circles_and_labels(self):
+        draw_list, _ = self.draw(True)
+        self.assertTrue(draw_list.add_circle.called)
+        self.assertTrue(draw_list.add_text.called)

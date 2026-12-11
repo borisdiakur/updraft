@@ -1,4 +1,5 @@
 import math
+import time
 
 import imgui
 
@@ -10,6 +11,7 @@ from .constants import (
     METERS_PER_DEGREE_LATITUDE,
 )
 from .explain import explain_thermals, explain_waves
+from .lift_map import lift_field
 from .settings import Settings
 
 
@@ -33,6 +35,18 @@ class ControlPanel:
     COMPASS_ARROW_LENGTH_PX = 24.0
     COMPASS_ARROW_HALF_WIDTH_PX = 9.0
     THERMAL_DRIFT_LINE_DIM_FACTOR = 0.55
+    # The heat view covers the map's corners when the map is rotated.
+    LIFT_FIELD_RANGE_M = DIAGNOSTIC_MAP_RANGE_M * 1.42
+    LIFT_FIELD_CELL_M = 300.0
+    LIFT_FIELD_REFRESH_SECONDS = 0.25
+    LIFT_HEAT_MIN_FRACTION = 0.04
+    LIFT_HEAT_MAX_ALPHA = 0.75
+    LIFT_HEAT_COLOURS = (
+        (0.0, (1.00, 0.90, 0.25)),
+        (0.6, (1.00, 0.50, 0.10)),
+        (1.0, (0.95, 0.25, 0.10)),
+    )
+    SINK_HEAT_COLOUR = (0.25, 0.55, 1.00)
 
     # Pixels the window grows by while a section is open.
     DEV_EXTRA_HEIGHT_PX = 400.0
@@ -51,6 +65,7 @@ class ControlPanel:
         self.render_cloud_stack = False
         self.cloud_overlay_detail = "Cloud overlay: not drawn yet."
         self.dev_mode = False
+        self._lift_cache = None
         self.extra_height_px = 0.0
 
     def draw(
@@ -78,6 +93,9 @@ class ControlPanel:
             wave_map,
             cloud_radar,
             heading,
+            force_backend,
+            settings,
+            aircraft_state,
         )
 
         imgui.separator()
@@ -97,6 +115,7 @@ class ControlPanel:
                 wave_map,
                 cloud_radar,
                 weather_state,
+                force_backend,
             )
 
             extra += max(0.0, imgui.get_cursor_pos_y() - start_y)
@@ -178,6 +197,7 @@ class ControlPanel:
         wave_map,
         cloud_radar,
         weather_state,
+        force_backend=None,
     ):
         imgui.text("Thermals:")
         self.draw_checklist(
@@ -189,7 +209,7 @@ class ControlPanel:
                 cloud_radar,
             )
         )
-        waves = explain_waves(settings, wave_map)
+        waves = explain_waves(settings, wave_map, force_backend)
 
         if waves:
             imgui.separator()
@@ -224,6 +244,10 @@ class ControlPanel:
             "Updraft enabled",
             settings.master_enabled,
         )
+        _, settings.dev_mode = imgui.checkbox(
+            "Developer mode",
+            settings.dev_mode,
+        )
 
         imgui.separator()
         imgui.text("Thermals")
@@ -252,6 +276,13 @@ class ControlPanel:
             Settings.WAVE_STRENGTH_MIN_MPS,
             Settings.WAVE_STRENGTH_MAX_MPS,
             "%.1f m/s",
+        )
+        _, settings.wave_rotor_turbulence = imgui.slider_float(
+            "Rotor turbulence",
+            settings.wave_rotor_turbulence,
+            0.0,
+            1.0,
+            "%.2f",
         )
         _, settings.lenticular_clouds_enabled = imgui.checkbox(
             "Lenticular clouds",
@@ -286,9 +317,9 @@ class ControlPanel:
             2.5,
             "%.2fx",
         )
-        _, settings.cloud_thermal_frequency = imgui.slider_float(
-            "Working clouds",
-            settings.cloud_thermal_frequency,
+        _, settings.cloud_thermal_coverage = imgui.slider_float(
+            "Cloud thermal coverage",
+            settings.cloud_thermal_coverage,
             0.0,
             1.0,
             "%.2f",
@@ -298,11 +329,11 @@ class ControlPanel:
             settings.cloud_thermal_storms_enabled,
         )
         _, settings.wave_rotor_enabled = imgui.checkbox(
-            "First-wave rotor sink zone",
+            "Rotor zones under each wave",
             settings.wave_rotor_enabled,
         )
         _, settings.wave_rotor_strength_fraction = imgui.slider_float(
-            "Rotor sink fraction",
+            "Rotor lift/sink fraction",
             settings.wave_rotor_strength_fraction,
             0.0,
             1.0,
@@ -439,7 +470,7 @@ class ControlPanel:
         )
         self.dim(
             "Lee wave: white wind barb (wind-from, knots), blue lift, "
-            "red sink, orange rotor sink. Opacity is smoothed source "
+            "red sink, orange rotor (lift upwind, sink downwind, turbulent). Opacity is smoothed source "
             "strength x glider altitude factor."
         )
         self.draw_wave_status(wave_map)
@@ -638,6 +669,9 @@ class ControlPanel:
         wave_map,
         cloud_radar,
         heading,
+        force_backend=None,
+        settings=None,
+        aircraft_state=None,
     ):
         x, y = imgui.get_cursor_screen_pos()
         size = min(
@@ -688,37 +722,51 @@ class ControlPanel:
             wave_map,
             heading,
         )
-        self.draw_wave_geometry(
-            draw_list,
-            cx,
-            cy,
-            scale,
-            wave_map,
-            heading,
-        )
-        self.draw_thermal_drift_lines(
-            draw_list,
-            x,
-            y,
-            size,
-            cx,
-            cy,
-            scale,
-            thermal_map,
-            heading,
-        )
-        self.draw_thermal_candidates(
-            draw_list,
-            x,
-            y,
-            size,
-            cx,
-            cy,
-            scale,
-            thermal_map,
-            heading,
-            imgui.get_color_u32_rgba(.90, .90, .90, 1.0),
-        )
+        if self.dev_mode or settings is None:
+            self.draw_wave_geometry(
+                draw_list,
+                cx,
+                cy,
+                scale,
+                wave_map,
+                heading,
+                force_backend,
+            )
+            self.draw_thermal_drift_lines(
+                draw_list,
+                x,
+                y,
+                size,
+                cx,
+                cy,
+                scale,
+                thermal_map,
+                heading,
+            )
+            self.draw_thermal_candidates(
+                draw_list,
+                x,
+                y,
+                size,
+                cx,
+                cy,
+                scale,
+                thermal_map,
+                heading,
+                imgui.get_color_u32_rgba(.90, .90, .90, 1.0),
+            )
+        else:
+            self.draw_lift_heat(
+                draw_list,
+                cx,
+                cy,
+                scale,
+                thermal_map,
+                wave_map,
+                settings,
+                aircraft_state,
+                heading,
+            )
         self.draw_glider_icon(draw_list, cx, cy)
         self.draw_wind_barb(
             draw_list,
@@ -1186,15 +1234,25 @@ class ControlPanel:
         scale,
         wave_map,
         heading,
+        force_backend=None,
     ):
         altitude_factor = getattr(
             wave_map,
             "altitude_factor",
             1.0,
         )
+        # Fade whichever of rotor and wave lift/sink the glider is not in.
+        in_rotor = bool(getattr(force_backend, "rotor_active", False))
+        in_wave = (
+            not in_rotor
+            and getattr(force_backend, "wave_active_zone_kind", "None")
+            in ("Lift", "Sink")
+        )
+        band_fade = 0.25 if in_rotor else 1.0
+        rotor_fade = 0.25 if in_wave else 1.0
 
         for band in wave_map.wave_bands:
-            strength = band.get("strength", 0.0) * altitude_factor
+            strength = band.get("strength", 0.0) * altitude_factor * band_fade
             colour = (
                 imgui.get_color_u32_rgba(
                     .35,
@@ -1225,9 +1283,11 @@ class ControlPanel:
                 .75 + 2.0 * strength,
             )
 
-        if wave_map.rotor_zone is not None:
-            zone = wave_map.rotor_zone
+        for zone in wave_map.rotor_zones:
             strength = zone.get("strength", 0.0) * altitude_factor
+            if in_rotor:
+                strength = max(strength, 0.6)
+            strength *= rotor_fade
             colour = imgui.get_color_u32_rgba(
                 1.0,
                 .60,
@@ -1248,6 +1308,91 @@ class ControlPanel:
                 colour,
                 1.25 + 2.0 * strength,
             )
+
+    def draw_lift_heat(
+        self,
+        draw_list,
+        cx,
+        cy,
+        scale,
+        thermal_map,
+        wave_map,
+        settings,
+        aircraft_state,
+        heading,
+    ):
+        """Net lift as warm colour and net sink as cold blue, one shape.
+
+        Thermals and waves add up as the force backend applies them;
+        where there is almost no lift or sink the map stays clear.
+        """
+        now = time.monotonic()
+
+        if (
+            self._lift_cache is None
+            or now - self._lift_cache[0] >= self.LIFT_FIELD_REFRESH_SECONDS
+        ):
+            self._lift_cache = (
+                now,
+                lift_field(
+                    thermal_map,
+                    wave_map,
+                    settings,
+                    getattr(aircraft_state, "agl_m", 0.0),
+                    self.LIFT_FIELD_RANGE_M,
+                    self.LIFT_FIELD_CELL_M,
+                ),
+            )
+
+        cell_m = self.LIFT_FIELD_CELL_M
+        half = math.ceil(2.0 * self.LIFT_FIELD_RANGE_M / cell_m) / 2.0
+        reference_mps = max(0.5, settings.thermal_strength_mps)
+
+        for (column, row), value in self._lift_cache[1].items():
+            fraction = value / reference_mps
+
+            if abs(fraction) < self.LIFT_HEAT_MIN_FRACTION:
+                continue
+
+            red, green, blue = (
+                self.lift_heat_colour(fraction)
+                if fraction > 0.0
+                else self.SINK_HEAT_COLOUR
+            )
+            alpha = self.LIFT_HEAT_MAX_ALPHA * min(1.0, abs(fraction)) ** 0.7
+            colour = imgui.get_color_u32_rgba(red, green, blue, alpha)
+            west = (column - half) * cell_m
+            east = west + cell_m
+            south = (row - half) * cell_m
+            north = south + cell_m
+            corners = [
+                self.map_point(cx, cy, e, n, heading, scale)
+                for e, n in (
+                    (west, south),
+                    (east, south),
+                    (east, north),
+                    (west, north),
+                )
+            ]
+            draw_list.add_quad_filled(
+                corners[0][0], corners[0][1],
+                corners[1][0], corners[1][1],
+                corners[2][0], corners[2][1],
+                corners[3][0], corners[3][1],
+                colour,
+            )
+
+    def lift_heat_colour(self, fraction):
+        """Yellow for weak lift, orange for a good thermal, red beyond."""
+        position = min(1.0, fraction / 1.6)
+        stops = self.LIFT_HEAT_COLOURS
+
+        for (start, low), (end, high) in zip(stops, stops[1:]):
+            if position <= end:
+                mix = (position - start) / (end - start)
+                return tuple(a + (b - a) * mix for a, b in zip(low, high))
+
+        return stops[-1][1]
 
     def draw_thermal_drift_lines(
         self,

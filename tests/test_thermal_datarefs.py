@@ -59,7 +59,7 @@ class FakeXP:
 def cloud_thermal_map():
     tmap = ThermalMap()
     settings = Settings()
-    settings.cloud_thermal_frequency = 1.0
+    settings.cloud_thermal_coverage = 1.0
     weather = make_weather()
     radar = StubRadar(
         cells=[

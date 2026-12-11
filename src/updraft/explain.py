@@ -155,7 +155,7 @@ def _nearest_thermal(candidates):
     return lines, distance_m <= core_m
 
 
-def explain_waves(settings, wave_map):
+def explain_waves(settings, wave_map, force_backend=None):
     if not settings.master_enabled:
         return []
 
@@ -196,12 +196,36 @@ def explain_waves(settings, wave_map):
     if source.get("state") == "candidate":
         lines.append(("warn", "A wave is forming behind the ridge."))
     else:
-        lines.append(("ok", "Wave active behind the ridge."))
+        lines.append(_wave_position(force_backend))
 
     if wave_map.altitude_factor < LOW_ALTITUDE_FACTOR:
         lines.append(("warn", "Your altitude is not ideal: wave lift is weak."))
 
     return lines
+
+
+def _wave_position(force_backend):
+    """Where the glider is in the wave right now."""
+    kind = getattr(force_backend, "wave_active_zone_kind", "None")
+    strength = getattr(force_backend, "wave_active_strength_mps", 0.0)
+
+    if getattr(force_backend, "rotor_active", False) or kind == "Rotor":
+        return (
+            "warn",
+            "In rotor: expect turbulence; lift on the upwind side, sink on "
+            "the downwind side.",
+        )
+
+    if kind == "Lift":
+        return ("ok", f"In wave lift ({strength:+.1f} m/s).")
+
+    if kind == "Sink":
+        return ("bad", f"In wave sink ({strength:+.1f} m/s).")
+
+    return (
+        "info",
+        "Wave active, but you are between its lift and sink zones.",
+    )
 
 
 def _wave_environment(message):

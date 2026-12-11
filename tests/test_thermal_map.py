@@ -235,7 +235,7 @@ class TestThermalMap(unittest.TestCase):
     def test_end_to_end_cloud_and_blue_thermal_updates(self):
         tmap = ThermalMap()
         settings = Settings()
-        settings.cloud_thermal_frequency = 1.0
+        settings.cloud_thermal_coverage = 1.0
         weather = make_weather()
         terrain = StubTerrain()
         radar = StubRadar(
@@ -290,3 +290,120 @@ class TestRainedOn(unittest.TestCase):
         self.assertFalse(
             thermal_map._rained_on(0.0, 0.0, self.radar(0.9, available=False))
         )
+
+
+def cloud_cell(east_m, north_m, ratio=0.8, base=1800.0, top=2900.0):
+    return {
+        "latitude": 47.0 + north_m / 111320.0,
+        "longitude": 11.0 + east_m / (111320.0 * math.cos(math.radians(47.0))),
+        "base_msl_m": base,
+        "top_msl_m": top,
+        "cloud_ratio": ratio,
+        "precipitation_ratio": 0.0,
+    }
+
+
+class NarrowRadar(StubRadar):
+    def sample_at(self, lat, lon):
+        for cell in self._cells:
+            if self.distance_m(lat, lon, cell["latitude"], cell["longitude"]) <= 600.0:
+                return cell
+        return None
+
+
+class TestCloudShadeAndLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.tmap = ThermalMap()
+        self.tmap._reference_latitude_degrees = 47.0
+        self.tmap._reference_longitude_degrees = 11.0
+
+    def test_shadow_falls_away_from_the_sun(self):
+        # Sun due south at 45 deg, base 1300 m AGL: the shadow lies
+        # 1300 m north of the cloud; the ground under the cloud is lit.
+        weather = make_weather(wind_speed_mps=0.0)
+        radar = NarrowRadar(cells=[cloud_cell(0.0, -1300.0)])
+        shaded = self.tmap._ground_shade(0.0, 0.0, 1300.0, weather, radar)
+        lit = self.tmap._ground_shade(0.0, -1300.0, 1300.0, weather, radar)
+        self.assertGreater(shaded, 0.5)
+        self.assertEqual(lit, 0.0)
+
+    def test_ground_stays_cool_upwind_of_the_cloud(self):
+        # Wind from the west carries the cloud east, so the cloud now at
+        # x=+2000 shaded x=0 about 200 s ago.
+        weather = make_weather(wind_speed_mps=10.0, wind_direction_degrees=270.0)
+        radar = NarrowRadar(cells=[cloud_cell(2000.0, -1300.0)])
+        trail = self.tmap._ground_shade(0.0, 0.0, 1300.0, weather, radar)
+        ahead = self.tmap._ground_shade(-3000.0, 0.0, 1300.0, weather, radar)
+        self.assertGreater(trail, 0.0)
+        self.assertEqual(ahead, 0.0)
+
+    def test_windward_edge_favoured_only_in_strong_wind(self):
+        radar = NarrowRadar(cells=[cloud_cell(1500.0, 0.0)])
+        strong = make_weather(wind_speed_mps=10.0, wind_direction_degrees=270.0)
+        light = make_weather(wind_speed_mps=1.0, wind_direction_degrees=270.0)
+        windward = self.tmap._windward_bias(500.0, 0.0, strong, radar)
+        lee = self.tmap._windward_bias(2500.0, 0.0, strong, radar)
+        self.assertGreater(windward, 1.0)
+        self.assertLess(lee, 1.0)
+        self.assertEqual(self.tmap._windward_bias(500.0, 0.0, light, radar), 1.0)
+
+    def test_thermals_under_one_cloud_share_its_lifecycle(self):
+        settings = Settings()
+        settings.cloud_thermal_coverage = 1.0
+        weather = make_weather(wind_speed_mps=0.0)
+        radar = StubRadar(cells=[cloud_cell(0.0, 0.0, ratio=0.9)])
+        self.tmap.update(
+            47.0, 11.0, 1200.0, StubTerrain(), weather, settings, 0.25, radar
+        )
+        cores = self.tmap.candidates
+        self.assertGreater(len(cores), 3)
+        self.assertEqual(len({c["cloud_id"] for c in cores}), 1)
+        self.assertEqual(len({c["lifecycle_phase"] for c in cores}), 1)
+        floor = 0.25 * (1.0 - 0.25)
+        self.assertTrue(all(c["lifecycle_factor"] >= floor - 1e-9 for c in cores))
+
+    def test_cloud_keeps_identity_while_drifting(self):
+        settings = Settings()
+        settings.cloud_thermal_coverage = 1.0
+        weather = make_weather(wind_speed_mps=8.0, wind_direction_degrees=270.0)
+        east = 0.0
+        ids = []
+
+        for _ in range(4):
+            radar = StubRadar(cells=[cloud_cell(east, 0.0, ratio=0.9)])
+            radar.revision += len(ids)
+            self.tmap.update(
+                47.0, 11.0, 1200.0, StubTerrain(), weather, settings, 10.0, radar
+            )
+            self.tmap._cloud_derive_seconds = 10.0
+            ids.append({c["cloud_id"] for c in self.tmap.candidates})
+            east += 80.0
+
+        self.assertTrue(all(len(i) == 1 for i in ids))
+        self.assertEqual(len(set.union(*ids)), 1)
+
+
+class TestTerrainRefresh(unittest.TestCase):
+    def test_terrain_thermals_follow_time_and_shade_between_scans(self):
+        tmap = ThermalMap()
+        settings = Settings()
+        settings.cloud_thermals_enabled = False
+        weather = make_weather(wind_speed_mps=0.0)
+        terrain = StubTerrain()
+
+        for _ in range(120):
+            tmap.update(47.0, 11.0, 1200.0, terrain, weather, settings, 0.25, None)
+            if tmap.scan_generation_complete and tmap.candidates:
+                break
+
+        candidate = tmap.candidates[0]
+        key = candidate["key"]
+        before = candidate["lifecycle_seconds"], candidate["placement_quality"]
+        cell = tmap.opportunity_cells[key]
+        radar = NarrowRadar(
+            cells=[cloud_cell(cell["east_m"], cell["north_m"] - 1300.0)]
+        )
+        tmap.update(47.0, 11.0, 1200.0, terrain, weather, settings, 60.0, radar)
+        after = next(c for c in tmap.candidates if c["key"] == key)
+        self.assertNotEqual(before[0], after["lifecycle_seconds"])
+        self.assertLess(after["placement_quality"], before[1])

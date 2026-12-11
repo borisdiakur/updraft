@@ -30,7 +30,7 @@ class Settings:
     cloud_thermal_strength_multiplier: float = 1.6
     # Share of qualifying clouds that actually work. Real cumulus fields
     # contain dead clouds, so this is deliberately below 1.0.
-    cloud_thermal_frequency: float = 0.80
+    cloud_thermal_coverage: float = 0.80
     cloud_thermal_storms_enabled: bool = True
 
     wave_force_enabled: bool = True
@@ -41,6 +41,7 @@ class Settings:
     wave_force_gate_close_ramp_n_per_second: float = 4000.0
     wave_rotor_enabled: bool = True
     wave_rotor_strength_fraction: float = 0.40
+    wave_rotor_turbulence: float = 0.50
 
     lenticular_clouds_enabled: bool = True
 
@@ -163,8 +164,8 @@ class Settings:
         self.cloud_thermal_storms_enabled = bool(
             self.cloud_thermal_storms_enabled
         )
-        self.cloud_thermal_frequency = self.clamp_float(
-            self.cloud_thermal_frequency,
+        self.cloud_thermal_coverage = self.clamp_float(
+            self.cloud_thermal_coverage,
             0.80,
             0.0,
             1.0,
@@ -205,6 +206,12 @@ class Settings:
         self.wave_rotor_strength_fraction = self.clamp_float(
             self.wave_rotor_strength_fraction,
             0.40,
+            0.0,
+            1.0,
+        )
+        self.wave_rotor_turbulence = self.clamp_float(
+            self.wave_rotor_turbulence,
+            0.50,
             0.0,
             1.0,
         )

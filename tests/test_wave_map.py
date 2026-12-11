@@ -187,7 +187,8 @@ class TestWaveMap(unittest.TestCase):
         self.assertTrue(wmap.wave_bands)
         self.assertEqual(wmap.wave_bands[0]["kind"], "Lift")
         self.assertEqual(wmap.wave_bands[1]["kind"], "Sink")
-        self.assertIsNotNone(wmap.rotor_zone)
+        self.assertTrue(wmap.rotor_zones)
+        self.assertEqual(wmap.rotor_zones[0]["kind"], "Rotor")
         d1, d2 = wmap.lenticular_distances()
         self.assertGreater(d2, d1)
 
