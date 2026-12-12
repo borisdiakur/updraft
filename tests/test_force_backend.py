@@ -119,6 +119,23 @@ class TestRotor(unittest.TestCase):
         self.run_rotor(make_rotor_wave_map(center_relative_east_m=-300.0), 5.0)
         self.assertLess(self.backend.wave_active_strength_mps, 0.0)
 
+    def test_shaped_rotor_profile_is_centreline_relative(self):
+        # Glider on the bend of the shaped centreline: inside the rotor
+        # (factor > 0) but at its middle, so the profile is zero rather
+        # than the saturated downwind value the straight axis would give.
+        shape = ((-1500.0, 0.0, 1.0), (0.0, 1000.0, 1.0), (1500.0, 0.0, 1.0))
+        wmap = make_rotor_wave_map(
+            center_relative_east_m=-1000.0, shape=shape
+        )
+
+        rotor = self.backend.rotor_state(
+            make_aircraft(), wmap, self.settings
+        )
+
+        self.assertIsNotNone(rotor)
+        self.assertGreater(rotor["factor"], 0.0)
+        self.assertAlmostEqual(rotor["profile"], 0.0)
+
     def test_turbulence_is_irregular_and_off_outside_the_rotor(self):
         wmap = make_rotor_wave_map()
         forces = self.run_rotor(wmap, 5.0)

@@ -33,8 +33,15 @@ class WaveMap:
         self.wind_to_bearing_degrees = None
         self.wind_speed_mps = 0.0
         self.wind_sample_label = "Unavailable"
+        self.last_wind_to_bearing_degrees = None
+        self.last_wind_speed_mps = 0.0
+        self.last_wind_sample_label = "Unavailable"
         self.environment_eligible = False
         self.environment_message = "weather assessment pending"
+        self.environment_close_reason = None
+        self.environment_close_seconds = 0.0
+        self.wave_reference = None
+        self.wave_reference_source_id = None
         self.display_strength = 0.0
         self.altitude_factor = 1.0
         self.last_latitude = None
@@ -81,7 +88,7 @@ class WaveMap:
         )
 
         self._set_wind(weather)
-        self._assess_environment(weather)
+        self._assess_environment(weather, elapsed_seconds)
         self._extend_regional_scan(latitude, longitude)
 
         self.terrain_available = bool(terrain.available)
@@ -121,7 +128,8 @@ class WaveMap:
         self._assess_source_groups()
         self._assess_source_eligibility()
         self._update_render_strengths(elapsed_seconds)
-        self._build_geometry()
+        self._build_geometry(elapsed_seconds)
+        self._update_wave_reference(weather)
 
         scanned = sum(
             self.regional_cells[key]["attempted"]
@@ -305,6 +313,7 @@ class WaveMap:
                         "north_m": y_index * WAVE_REGIONAL_SPACING_M,
                         "sample": None,
                         "attempted": False,
+                        "attempts": 0,
                     }
 
         retain = half * 2
@@ -353,28 +362,51 @@ class WaveMap:
 
         probes = 0
 
-        while (
-            probes < WAVE_REGIONAL_PROBES_PER_TICK
-            and self.regional_next < len(self.regional_keys)
-        ):
-            key = self.regional_keys[self.regional_next]
-            self.regional_next += 1
+        while probes < WAVE_REGIONAL_PROBES_PER_TICK:
+            # Skip cells that are settled (sampled, or out of retries).
+            while self.regional_next < len(self.regional_keys) and (
+                self.regional_cells[self.regional_keys[self.regional_next]][
+                    "attempted"
+                ]
+            ):
+                self.regional_next += 1
 
-            cell = self.regional_cells[key]
+            if self.regional_next >= len(self.regional_keys):
+                if all(
+                    self.regional_cells[key]["attempted"]
+                    for key in self.regional_keys
+                ):
+                    break
 
-            if cell["attempted"]:
+                # A missed probe stays pending for a later pass instead
+                # of being written off as "no terrain" forever.
+                self.regional_next = 0
                 continue
 
+            key = self.regional_keys[self.regional_next]
+            self.regional_next += 1
+            cell = self.regional_cells[key]
+
+            cell["attempts"] = cell.get("attempts", 0) + 1
             cell["sample"] = terrain.sample_location(
                 cell["latitude"],
                 cell["longitude"],
                 altitude_msl_m,
             )
-            cell["attempted"] = True
+            # Settled once terrain answers, or once the retry budget is
+            # spent (a cell the probe can never hit must not stall the
+            # scan forever).
+            cell["attempted"] = (
+                cell["sample"] is not None
+                or cell["attempts"] >= WAVE_REGIONAL_PROBE_MAX_ATTEMPTS
+            )
             probes += 1
             self._record_probed_cell(key, cell)
 
-        if self.regional_next >= len(self.regional_keys):
+        if all(
+            self.regional_cells[key]["attempted"]
+            for key in self.regional_keys
+        ):
             self.regional_scan_complete = True
             return True
 
@@ -678,6 +710,14 @@ class WaveMap:
                     axis_east,
                     axis_north,
                 ),
+                "crest_shape": self._crest_shape(
+                    crest,
+                    crest_points,
+                    center_east_m,
+                    center_north_m,
+                    axis_east,
+                    axis_north,
+                ),
                 "score": (
                     span_m
                     * mean_drop_m
@@ -732,6 +772,153 @@ class WaveMap:
         )
 
         return math.cos(angle), math.sin(angle)
+
+    def _crest_shape(
+        self,
+        crest,
+        crest_points,
+        center_east_m,
+        center_north_m,
+        axis_east,
+        axis_north,
+    ):
+        """Bend of the crest segment, as stations in the crest axis frame.
+
+        Each station is ``(along_m, cross_m, width_factor)`` relative to
+        the crest centre: ``along`` along the principal axis, ``cross``
+        sideways from the straight axis (the bend), and the width factor
+        scaled by that station's lee drop relative to the crest mean, so
+        a weak stretch of ridge makes a narrower band. Coordinates come
+        off a 500 m cell grid, so cross and drop get one three-point
+        smoothing pass before the stations are thinned to
+        ``WAVE_SHAPE_MAX_STATIONS`` (ends kept).
+        """
+        if len(crest) < 2 or len(crest) != len(crest_points):
+            return None
+
+        # Cross unit for bearing + 90 degrees, matching the frame the
+        # force and the UI decompose zones in.
+        cross_east, cross_north = axis_north, -axis_east
+        raw = []
+
+        for entry, (east_m, north_m) in zip(crest, crest_points):
+            rel_east = east_m - center_east_m
+            rel_north = north_m - center_north_m
+            raw.append(
+                (
+                    rel_east * axis_east + rel_north * axis_north,
+                    rel_east * cross_east + rel_north * cross_north,
+                    float(entry[0]),
+                )
+            )
+
+        raw.sort(key=lambda station: station[0])
+        mean_drop_m = sum(station[2] for station in raw) / len(raw)
+        smoothed = []
+
+        for index, (along_m, cross_m, drop_m) in enumerate(raw):
+            window = raw[max(0, index - 1) : index + 2]
+            smoothed.append(
+                (
+                    along_m,
+                    sum(station[1] for station in window) / len(window),
+                    sum(station[2] for station in window) / len(window),
+                )
+            )
+
+        stations = []
+        for along_m, cross_m, drop_m in smoothed:
+            if mean_drop_m > 0.0:
+                ratio = max(0.0, min(1.0, drop_m / mean_drop_m))
+            else:
+                ratio = 1.0
+            stations.append(
+                (
+                    along_m,
+                    cross_m,
+                    WAVE_SHAPE_STRENGTH_WIDTH_MIN
+                    + (1.0 - WAVE_SHAPE_STRENGTH_WIDTH_MIN) * ratio,
+                )
+            )
+
+        if len(stations) > WAVE_SHAPE_MAX_STATIONS:
+            picked = []
+
+            for pick in range(WAVE_SHAPE_MAX_STATIONS):
+                index = round(
+                    pick
+                    * (len(stations) - 1)
+                    / (WAVE_SHAPE_MAX_STATIONS - 1)
+                )
+                if not picked or index != picked[-1]:
+                    picked.append(index)
+
+            stations = [stations[index] for index in picked]
+
+        return tuple(stations)
+
+    def _band_shape(self, crest_shape, half_length_m):
+        """Crest shape made zone-relative: clipped/extended to the zone
+        ends and tapered there.
+
+        Stations are relative to the crest centre, and a band centre is
+        the crest centre translated downwind by the same vector that
+        translates every crest point, so the stations carry over to a
+        band (and rotor) unchanged apart from the ends: stations past
+        ``half_length_m`` clip to it, missing ends extend flat to it
+        (a crest shorter than the minimum band, or one cut off by the
+        scan edge), and the last ``WAVE_SHAPE_END_TAPER_START_FRACTION``
+        of each side tapers to ``WAVE_SHAPE_END_WIDTH_FRACTION``.
+        Returns ``None`` when there is no usable crest shape, leaving
+        the rectangle behaviour in the force and the drawing.
+        """
+        if (
+            not crest_shape
+            or len(crest_shape) < 2
+            or half_length_m <= 0.0
+        ):
+            return None
+
+        stations = []
+        for along_m, cross_m, width_factor in crest_shape:
+            along_m = max(-half_length_m, min(half_length_m, along_m))
+
+            if stations and along_m <= stations[-1][0]:
+                continue
+
+            stations.append((along_m, cross_m, width_factor))
+
+        if len(stations) < 2:
+            return None
+
+        if stations[0][0] > -half_length_m:
+            stations.insert(
+                0, (-half_length_m, stations[0][1], stations[0][2])
+            )
+
+        if stations[-1][0] < half_length_m:
+            stations.append(
+                (half_length_m, stations[-1][1], stations[-1][2])
+            )
+
+        shaped = []
+        taper_span = 1.0 - WAVE_SHAPE_END_TAPER_START_FRACTION
+
+        for along_m, cross_m, width_factor in stations:
+            fraction = abs(along_m) / half_length_m
+
+            if fraction > WAVE_SHAPE_END_TAPER_START_FRACTION:
+                taper = self._smoothstep(
+                    (fraction - WAVE_SHAPE_END_TAPER_START_FRACTION)
+                    / taper_span
+                )
+                width_factor *= 1.0 - (
+                    1.0 - WAVE_SHAPE_END_WIDTH_FRACTION
+                ) * taper
+
+            shaped.append((along_m, cross_m, width_factor))
+
+        return tuple(shaped)
 
     def _band_half_length(self, span_m, run, axis_east, axis_north):
         first, last = run[0], run[-1]
@@ -898,11 +1085,15 @@ class WaveMap:
         source["missing_seconds"] = 0.0
         source["relocation_seconds"] = 0.0
         source["ineligible_seconds"] = 0.0
+        source["blocked_seconds"] = 0.0
+        source["blocked_downwind_m"] = float("inf")
         source["terrain_strength"] = candidate["terrain_strength"]
         source["span_m"] = candidate["span_m"]
         source["mean_drop_m"] = candidate["mean_drop_m"]
         source["score"] = candidate["score"]
         source["half_length_m"] = candidate["half_length_m"]
+        if candidate.get("crest_shape") is not None:
+            source["crest_shape"] = candidate["crest_shape"]
         source["crest_elevation_msl_m"] = candidate[
             "crest_elevation_msl_m"
         ]
@@ -963,6 +1154,8 @@ class WaveMap:
         source["mean_drop_m"] = candidate["mean_drop_m"]
         source["score"] = candidate["score"]
         source["half_length_m"] = candidate["half_length_m"]
+        if candidate.get("crest_shape") is not None:
+            source["crest_shape"] = candidate["crest_shape"]
         source["crest_elevation_msl_m"] = candidate[
             "crest_elevation_msl_m"
         ]
@@ -1180,6 +1373,7 @@ class WaveMap:
             "span_m": candidate["span_m"],
             "mean_drop_m": candidate["mean_drop_m"],
             "half_length_m": candidate["half_length_m"],
+            "crest_shape": candidate.get("crest_shape"),
             "strength": 0.0,
             "render_strength": 0.0,
             "display_strength": 0.0,
@@ -1198,6 +1392,8 @@ class WaveMap:
             "candidate_age_seconds": 0.0,
             "missing_seconds": 0.0,
             "ineligible_seconds": 0.0,
+            "blocked_seconds": 0.0,
+            "blocked_downwind_m": float("inf"),
             "relocation_seconds": 0.0,
             "removing": False,
             "crossfade_remaining_seconds": 0.0,
@@ -1236,99 +1432,149 @@ class WaveMap:
 
     # Environment gating -------------------------------------------------
 
-    def _assess_environment(self, weather):
-        if not weather.available:
-            self._close_environment("weather unavailable")
+    def _assess_environment(self, weather, elapsed_seconds=1.0):
+        eligible, message, reason = self._evaluate_environment(weather)
+
+        if eligible:
+            self.environment_eligible = True
+            self.environment_message = message
+            self.environment_close_reason = None
+            self.environment_close_seconds = 0.0
             return
+
+        confirm_seconds = self._environment_confirm_seconds(reason)
+
+        if self.environment_eligible and confirm_seconds > 0.0:
+            # Confirmation is keyed on the reason category, not the
+            # message text: spread and precipitation values change from
+            # sample to sample, so keying on the full message would
+            # reset the timer every tick and never close the gate.
+            if self.environment_close_reason == reason:
+                self.environment_close_seconds += max(0.0, elapsed_seconds)
+            else:
+                self.environment_close_reason = reason
+                self.environment_close_seconds = 0.0
+
+            if self.environment_close_seconds < confirm_seconds:
+                # Keep the gate open and the last positive message while
+                # the new reason is confirmed. A single weather sample or
+                # an outlier in the wind window must not flash the wave.
+                return
+
+        self.environment_close_reason = None
+        self.environment_close_seconds = 0.0
+        self._close_environment(message)
+
+    def _environment_confirm_seconds(self, reason):
+        if reason == "wind_history":
+            # The history is refilling after a restart (weather step,
+            # reposition, or a new ridge reference). Hold the gate for
+            # the refill window instead of flashing "measuring wind"
+            # for the whole of it; the source-level wind checks (speed
+            # and crosswind angle) still apply meanwhile.
+            return max(
+                WAVE_ENVIRONMENT_CONFIRM_SECONDS,
+                WAVE_WIND_MIN_HISTORY_SECONDS,
+            )
+
+        return WAVE_ENVIRONMENT_CONFIRM_SECONDS
+
+    def _evaluate_environment(self, weather):
+        if not weather.available:
+            return False, "weather unavailable", "weather_unavailable"
 
         if weather.precipitation_rate_alt > WAVE_MAX_PRECIPITATION_RATE:
-            self._close_environment(
+            return (
+                False,
                 f"precipitation {weather.precipitation_rate_alt:.2f}; "
-                "wave gate closed"
+                "wave gate closed",
+                "precipitation",
             )
-            return
 
-        if weather.precipitation_on_aircraft_ratio > 0.0:
-            self._close_environment(
-                "precipitation on aircraft; wave gate closed"
-            )
-            return
+        # "precipitation on aircraft" is a visual effect and can stay
+        # nonzero after leaving cloud, so it is not a hard wave gate. The
+        # weather precipitation rate above is the real check.
 
         if any(
             cloud["type"] == "Cumulonimbus"
             and cloud["coverage_percent"] > 0.0
             for cloud in weather.cloud_layers
         ):
-            self._close_environment(
-                "cumulonimbus present; wave gate closed"
+            return (
+                False,
+                "cumulonimbus present; wave gate closed",
+                "cumulonimbus",
             )
-            return
 
         if weather.thermal_climb_mps > WAVE_MAX_CONVECTIVE_CLIMB_MPS:
-            self._close_environment(
+            return (
+                False,
                 f"convective climb {weather.thermal_climb_mps:.1f} m/s; "
-                "wave gate closed"
+                "wave gate closed",
+                "convective_climb",
             )
-            return
 
         history = weather.wave_wind_history
         if len(history) < 2:
-            self._close_steadiness_gate("collecting wind history")
-            return
+            return self._steadiness_result(
+                "collecting wind history", "wind_history"
+            )
 
         history_seconds = (
             history[-1]["age_seconds"]
             - history[0]["age_seconds"]
         )
         if history_seconds < WAVE_WIND_MIN_HISTORY_SECONDS:
-            self._close_steadiness_gate(
+            return self._steadiness_result(
                 f"wind history {history_seconds:.0f}/"
-                f"{WAVE_WIND_MIN_HISTORY_SECONDS:.0f} s"
+                f"{WAVE_WIND_MIN_HISTORY_SECONDS:.0f} s",
+                "wind_history",
             )
-            return
 
         speeds = [sample["wind_speed_mps"] for sample in history]
-        speed_range = max(speeds) - min(speeds)
+        speed_range = self._robust_spread(speeds)
         if speed_range > WAVE_WIND_MAX_SPEED_RANGE_MPS:
-            self._close_steadiness_gate(
+            return self._steadiness_result(
                 f"wind speed spread {speed_range:.1f} m/s; "
-                f"limit {WAVE_WIND_MAX_SPEED_RANGE_MPS:.1f} m/s"
+                f"limit {WAVE_WIND_MAX_SPEED_RANGE_MPS:.1f} m/s",
+                "wind_speed_spread",
             )
-            return
 
-        direction_spread = self._direction_spread_degrees(
+        direction_spread = self._robust_direction_spread(
             [
                 sample["wind_direction_degrees"]
                 for sample in history
             ]
         )
         if direction_spread > WAVE_WIND_MAX_DIRECTION_SPREAD_DEGREES:
-            self._close_steadiness_gate(
+            return self._steadiness_result(
                 f"wind direction spread {direction_spread:.0f} deg; "
-                f"limit {WAVE_WIND_MAX_DIRECTION_SPREAD_DEGREES:.0f} deg"
+                f"limit {WAVE_WIND_MAX_DIRECTION_SPREAD_DEGREES:.0f} deg",
+                "wind_direction_spread",
             )
-            return
 
-        self.environment_eligible = True
-        self.environment_message = (
+        return (
+            True,
             f"steady wind {history_seconds:.0f} s; "
             f"speed spread {speed_range:.1f} m/s; "
-            f"direction spread {direction_spread:.0f} deg"
+            f"direction spread {direction_spread:.0f} deg",
+            None,
         )
 
     def _close_environment(self, message):
         self.environment_eligible = False
         self.environment_message = message
 
-    def _close_steadiness_gate(self, message):
+    def _steadiness_result(self, message, reason):
         if self.reposition_grace_seconds > 0.0 and self.environment_eligible:
-            self.environment_message = (
+            return (
+                True,
                 f"{message}; held open after reposition for "
-                f"{self.reposition_grace_seconds:.0f} s"
+                f"{self.reposition_grace_seconds:.0f} s",
+                None,
             )
-            return
 
-        self._close_environment(message)
+        return False, message, reason
 
     def _direction_spread_degrees(self, directions):
         if not directions:
@@ -1347,6 +1593,61 @@ class WaveMap:
             normalized[0] + 360.0 - normalized[-1],
         )
         return 360.0 - largest_gap
+
+    def _robust_spread(self, values):
+        """Range that ignores the most extreme samples at each end."""
+        ordered = sorted(values)
+
+        if len(ordered) < WAVE_WIND_ROBUST_MIN_SAMPLES:
+            return ordered[-1] - ordered[0]
+
+        low = self._percentile(ordered, WAVE_WIND_ROBUST_FRACTION)
+        high = self._percentile(
+            ordered,
+            1.0 - WAVE_WIND_ROBUST_FRACTION,
+        )
+        return high - low
+
+    @staticmethod
+    def _percentile(ordered, fraction):
+        position = fraction * (len(ordered) - 1)
+        lower = int(math.floor(position))
+        upper = int(math.ceil(position))
+
+        if lower == upper:
+            return ordered[lower]
+
+        weight = position - lower
+        return (
+            ordered[lower] * (1.0 - weight)
+            + ordered[upper] * weight
+        )
+
+    def _robust_direction_spread(self, directions):
+        """Smallest arc that holds the least extreme samples.
+
+        A single brief veer, such as crossing a shear layer or a weather
+        reload, is dropped instead of being treated as a direction trend.
+        """
+        if len(directions) < WAVE_WIND_ROBUST_MIN_SAMPLES:
+            return self._direction_spread_degrees(directions)
+
+        ordered = sorted(direction % 360.0 for direction in directions)
+        count = max(
+            2,
+            int(
+                math.ceil(
+                    len(ordered)
+                    * (1.0 - 2.0 * WAVE_WIND_ROBUST_FRACTION)
+                )
+            ),
+        )
+        wrapped = ordered + [direction + 360.0 for direction in ordered]
+
+        return min(
+            wrapped[start + count - 1] - wrapped[start]
+            for start in range(len(ordered))
+        )
 
     def _assess_source_groups(self):
         """Let short ridges that line up strengthen one another.
@@ -1518,7 +1819,7 @@ class WaveMap:
 
     # Geometry -----------------------------------------------------------
 
-    def _build_geometry(self):
+    def _build_geometry(self, elapsed_seconds=0.0):
         self.wave_bands = []
         self.rotor_zones = []
         self.blocked_source_count = 0
@@ -1527,6 +1828,8 @@ class WaveMap:
         if not self.blocking_sorted:
             self.blocking_cells.sort(reverse=True)
             self.blocking_sorted = True
+
+        planned = []
 
         for source in self.regional_sources:
             if source.get("state") not in ("active", "fading"):
@@ -1542,15 +1845,82 @@ class WaveMap:
                 "bearing_degrees": source["bearing_degrees"],
                 "strength": strength,
                 "half_length_m": source["half_length_m"],
-                "blockers": self._blockers_above(
-                    source.get("crest_elevation_msl_m")
-                ),
+                "crest_shape": source.get("crest_shape"),
+                # Raw high terrain plus the crest line of any other live
+                # source downwind. The second handles a neighbouring
+                # ridge of similar height, which the crest+150 m raw
+                # threshold alone would let the train sail straight over:
+                # that ridge breaks this train and forces its own lee
+                # wave instead.
+                "blockers": tuple(
+                    self._blockers_above(
+                        source.get("crest_elevation_msl_m")
+                    )
+                )
+                + self._crest_blockers(source),
             }
 
-            if not self._append_geometry(source_geometry):
+            # A single newly scanned cell on the path to the first band
+            # used to delete the whole wave in one tick, bypassing every
+            # fade. Blocking now has to persist before it suppresses
+            # geometry; until then the unblocked geometry is kept, so a
+            # scan that slides a cell in and out cannot flicker the lift.
+            first_blocked = self._first_band_blocked(source_geometry)
+
+            if first_blocked:
+                source["blocked_seconds"] = (
+                    source.get("blocked_seconds", 0.0)
+                    + max(0.0, elapsed_seconds)
+                )
+            else:
+                source["blocked_seconds"] = 0.0
+
+            # Only first-band blocking is confirmed this way. A blocker
+            # further downwind still truncates the chain immediately, as
+            # before; the timer only bridges a cell appearing while the
+            # scan window slides.
+            if first_blocked and (
+                source.get("blocked_seconds", 0.0)
+                < WAVE_BLOCKING_CONFIRM_SECONDS
+            ):
+                effective_geometry = dict(source_geometry)
+                effective_geometry["blockers"] = ()
+                effective_geometry["blocked_downwind_m"] = float("inf")
+            else:
+                effective_geometry = source_geometry
+                effective_geometry["blocked_downwind_m"] = (
+                    self._blocked_downwind_m(effective_geometry)
+                )
+
+            # Lenticular clouds are placed from the source, not from the
+            # emitted bands, so they need the same cutoff: a train that
+            # breaks on downwind terrain must not keep its clouds.
+            source["blocked_downwind_m"] = effective_geometry[
+                "blocked_downwind_m"
+            ]
+            planned.append((source, effective_geometry))
+
+        # Second pass, once every source's cutoff is known: a crest near
+        # a whole wavelength downwind of an upwind crest is re-forced by
+        # the incoming train instead of merely replacing it (see
+        # _upstream_reinforcement). Computing this after the first pass
+        # lets the check use the upwind source's actual cutoff.
+        geometries_by_id = {
+            id(source): geometry for source, geometry in planned
+        }
+
+        for source, effective_geometry in planned:
+            effective_geometry["upstream_contributions"] = (
+                self._upstream_reinforcement(
+                    source,
+                    geometries_by_id,
+                )
+            )
+
+            if not self._append_geometry(effective_geometry):
                 self.blocked_source_count += 1
 
-            self._append_rotor_zone(source_geometry)
+            self._append_rotor_zone(effective_geometry)
 
         for zone in self.wave_bands:
             self._set_relative_center(zone)
@@ -1596,7 +1966,53 @@ class WaveMap:
             zone["center_north_m"] - self.aircraft_north_m
         )
 
+    def _first_band_blocked(self, geometry):
+        """Whether terrain already blocks the first (primary) lift band."""
+        if (
+            self.wind_to_bearing_degrees is None
+            or not geometry.get("blockers")
+        ):
+            return False
+
+        wind_east, wind_north = self._vector(
+            self.wind_to_bearing_degrees,
+            1.0,
+        )
+        spacing = self.band_spacing_m
+
+        return self._corridor_blocked_by_terrain(
+            geometry,
+            geometry["east_m"] + wind_east * spacing,
+            geometry["north_m"] + wind_north * spacing,
+            spacing * WAVE_BAND_HALF_WIDTH_FRACTION,
+            geometry["blockers"],
+        )
+
+    def _band_strength(self, geometry, index):
+        """Band/rotor strength, including upstream re-forcing.
+
+        A re-forcing contribution is the upwind train's strength at the
+        corresponding band ``index + offset`` bands further on, which
+        decays by the same per-wavelength factor from its value at this
+        source's first band. Contributions past the emitted train
+        (``WAVE_BAND_COUNT`` bands) do not exist. The total is capped
+        at the single-ridge envelope (``WAVE_REINFORCED_STRENGTH_MAX``).
+        """
+        decay = WAVE_PRIMARY_DECAY_FACTOR ** (index // 2)
+        strength = geometry["strength"] * decay
+
+        for offset, first_strength in geometry.get(
+            "upstream_contributions", ()
+        ):
+            if index + offset < WAVE_BAND_COUNT:
+                strength += first_strength * decay
+
+        return min(WAVE_REINFORCED_STRENGTH_MAX, strength)
+
     def _append_geometry(self, geometry):
+        if self.wind_to_bearing_degrees is None:
+            return False
+
         wind_east, wind_north = self._vector(
             self.wind_to_bearing_degrees,
             1.0,
@@ -1604,6 +2020,10 @@ class WaveMap:
         emitted = 0
         spacing = self.band_spacing_m
         half_width_m = spacing * WAVE_BAND_HALF_WIDTH_FRACTION
+        shape = self._band_shape(
+            geometry.get("crest_shape"),
+            geometry["half_length_m"],
+        )
 
         for index in range(WAVE_BAND_COUNT):
             distance_m = spacing * (index + 1)
@@ -1612,11 +2032,10 @@ class WaveMap:
             center_north_m = geometry["north_m"] + wind_north * distance_m
             bearing_degrees = geometry["bearing_degrees"]
 
-            if self._footprint_blocked_by_terrain(
+            if self._corridor_blocked_by_terrain(
+                geometry,
                 center_east_m,
                 center_north_m,
-                bearing_degrees,
-                geometry["half_length_m"],
                 half_width_m,
                 geometry["blockers"],
             ):
@@ -1629,18 +2048,13 @@ class WaveMap:
                         if index % 2 == 0
                         else "Sink"
                     ),
-                    "strength": (
-                        geometry["strength"]
-                        * (
-                            WAVE_PRIMARY_DECAY_FACTOR
-                            ** (index // 2)
-                        )
-                    ),
+                    "strength": self._band_strength(geometry, index),
                     "center_east_m": center_east_m,
                     "center_north_m": center_north_m,
                     "bearing_degrees": bearing_degrees,
                     "half_length_m": geometry["half_length_m"],
                     "half_width_m": half_width_m,
+                    "shape": shape,
                 }
             )
             emitted += 1
@@ -1648,12 +2062,19 @@ class WaveMap:
         return emitted > 0
 
     def _append_rotor_zone(self, geometry):
+        if self.wind_to_bearing_degrees is None:
+            return
+
         wind_east, wind_north = self._vector(
             self.wind_to_bearing_degrees,
             1.0,
         )
         spacing = self.band_spacing_m
         half_width_m = spacing * WAVE_ROTOR_HALF_WIDTH_FRACTION
+        shape = self._band_shape(
+            geometry.get("crest_shape"),
+            geometry["half_length_m"],
+        )
 
         # One rotor under each lift band's wave crest.
         for index in range(0, WAVE_BAND_COUNT, 2):
@@ -1662,11 +2083,10 @@ class WaveMap:
             center_north_m = geometry["north_m"] + wind_north * distance_m
             bearing_degrees = geometry["bearing_degrees"]
 
-            if self._footprint_blocked_by_terrain(
+            if self._corridor_blocked_by_terrain(
+                geometry,
                 center_east_m,
                 center_north_m,
-                bearing_degrees,
-                geometry["half_length_m"],
                 half_width_m,
                 geometry["blockers"],
             ):
@@ -1675,10 +2095,7 @@ class WaveMap:
             self._add_or_merge_rotor_zone(
                 {
                     "kind": "Rotor",
-                    "strength": (
-                        geometry["strength"]
-                        * WAVE_PRIMARY_DECAY_FACTOR ** (index // 2)
-                    ),
+                    "strength": self._band_strength(geometry, index),
                     "center_east_m": center_east_m,
                     "center_north_m": center_north_m,
                     "bearing_degrees": bearing_degrees,
@@ -1686,6 +2103,7 @@ class WaveMap:
                     "wind_north": wind_north,
                     "half_length_m": geometry["half_length_m"],
                     "half_width_m": half_width_m,
+                    "shape": shape,
                 }
             )
 
@@ -1751,38 +2169,350 @@ class WaveMap:
 
         return self.blocking_cells[:count]
 
-    def _footprint_blocked_by_terrain(
-        self,
-        center_east_m,
-        center_north_m,
-        bearing_degrees,
-        half_length_m,
-        half_width_m,
-        blockers,
-    ):
-        if not blockers:
-            return False
+    def _crest_blockers(self, source):
+        """Points along another live crest lying downwind of this source.
 
-        along_east, along_north = self._vector(bearing_degrees, 1.0)
-        cross_east, cross_north = self._vector(
-            bearing_degrees + 90.0,
+        A neighbouring ridge breaks the train even when it is not higher
+        than this crest (see ``_blockers_above``): the wave ends at its
+        crest line and that ridge forces its own lee wave beyond it.
+        Only active sources count -- a fading source is typically a
+        duplicate detection of a crest already kept, and a candidate is
+        not a confirmed feature yet.
+        """
+        if self.wind_to_bearing_degrees is None:
+            return ()
+
+        wind_east, wind_north = self._vector(
+            self.wind_to_bearing_degrees,
             1.0,
         )
+        along_east, along_north = self._vector(
+            source["bearing_degrees"],
+            1.0,
+        )
+        source_id = source.get("source_id")
+        blockers = []
 
-        for _, east, north in blockers:
-            relative_east = east - center_east_m
-            relative_north = north - center_north_m
+        for other in self.regional_sources:
+            if other is source or (
+                source_id is not None
+                and other.get("source_id") == source_id
+            ):
+                continue
 
-            along = (
+            if other.get("state") != "active":
+                continue
+
+            if (
+                self._axis_difference(
+                    source["bearing_degrees"],
+                    other["bearing_degrees"],
+                )
+                > WAVE_SOURCE_FOOTPRINT_AXIS_DIFFERENCE_DEGREES
+            ):
+                continue
+
+            east = other["east_m"] - source["east_m"]
+            north = other["north_m"] - source["north_m"]
+            downwind_m = east * wind_east + north * wind_north
+
+            if downwind_m <= WAVE_SOURCE_FOOTPRINT_CROSS_RIDGE_M:
+                continue
+
+            along_m = east * along_east + north * along_north
+
+            if abs(along_m) > (
+                source.get("half_length_m", 0.0)
+                + other.get("half_length_m", 0.0)
+            ):
+                continue
+
+            other_east, other_north = self._vector(
+                other["bearing_degrees"],
+                1.0,
+            )
+            steps = int(
+                other.get("half_length_m", 0.0)
+                / WAVE_REGIONAL_SPACING_M
+            )
+
+            for step in range(-steps, steps + 1):
+                offset_m = step * WAVE_REGIONAL_SPACING_M
+                blockers.append(
+                    (
+                        float("inf"),
+                        other["east_m"] + offset_m * other_east,
+                        other["north_m"] + offset_m * other_north,
+                    )
+                )
+
+        return tuple(blockers)
+
+    def _upstream_reinforcement(self, source, geometries_by_id):
+        """Upstream wave handed over to this crest, in band spacings.
+
+        A train still breaks at a downstream crest (see
+        ``_crest_blockers``) -- it does not sail through untouched, and
+        the upwind source keeps its cutoff, so no duplicate bands or
+        lenticulars appear beyond the crest. But when that crest lies
+        near a whole number of wavelengths downwind, the incoming wave
+        and the wave the crest forces itself are in phase: in reality
+        the crest re-forces the wave rather than destroying it, with
+        the two contributions adding. This returns that addition for
+        ``_band_strength`` to apply, as ``(band offset, strength at
+        this source's first band)`` pairs, one per qualifying upwind
+        source.
+
+        Phase is the cosine of the offset from the nearest whole
+        number of wavelengths, so the addition tapers to nothing a
+        quarter wavelength off phase and is clamped there: an
+        out-of-phase crest keeps the plain break-and-replace
+        behaviour, with no cancellation modelled. The contributing
+        train must actually break at this crest (its recorded cutoff
+        lies within a band spacing of the separation); a train cut
+        off by nearer terrain never reaches this ridge to re-force
+        it. Only the direct upwind contribution counts -- a train
+        re-forced further upwind is not relayed, which keeps this
+        conservative.
+        """
+        if (
+            source.get("state") != "active"
+            or self.wind_to_bearing_degrees is None
+        ):
+            return ()
+
+        wind_east, wind_north = self._vector(
+            self.wind_to_bearing_degrees,
+            1.0,
+        )
+        along_east, along_north = self._vector(
+            source["bearing_degrees"],
+            1.0,
+        )
+        spacing = self.band_spacing_m
+        wavelength_m = 2.0 * spacing
+        source_id = source.get("source_id")
+        contributions = []
+
+        for other in self.regional_sources:
+            if other is source or (
+                source_id is not None
+                and other.get("source_id") == source_id
+            ):
+                continue
+
+            if other.get("state") != "active":
+                continue
+
+            other_geometry = geometries_by_id.get(id(other))
+
+            if other_geometry is None:
+                continue
+
+            if (
+                self._axis_difference(
+                    source["bearing_degrees"],
+                    other["bearing_degrees"],
+                )
+                > WAVE_SOURCE_FOOTPRINT_AXIS_DIFFERENCE_DEGREES
+            ):
+                continue
+
+            east = source["east_m"] - other["east_m"]
+            north = source["north_m"] - other["north_m"]
+            separation_m = east * wind_east + north * wind_north
+
+            if separation_m <= WAVE_SOURCE_FOOTPRINT_CROSS_RIDGE_M:
+                continue
+
+            along_m = east * along_east + north * along_north
+
+            if abs(along_m) > (
+                source.get("half_length_m", 0.0)
+                + other.get("half_length_m", 0.0)
+            ):
+                continue
+
+            cycles = round(separation_m / wavelength_m)
+
+            if cycles < 1:
+                continue
+
+            offset_m = separation_m - cycles * wavelength_m
+            phase_factor = math.cos(math.pi * offset_m / spacing)
+
+            if phase_factor <= 0.0:
+                continue
+
+            blocked_m = other_geometry.get(
+                "blocked_downwind_m", float("inf")
+            )
+
+            if not (
+                separation_m - spacing
+                <= blocked_m
+                <= separation_m + spacing
+            ):
+                continue
+
+            band_offset = 2 * cycles
+
+            if band_offset >= WAVE_BAND_COUNT:
+                continue
+
+            first_strength = (
+                other_geometry["strength"]
+                * WAVE_PRIMARY_DECAY_FACTOR**cycles
+                * phase_factor
+            )
+
+            if first_strength > 0.0:
+                contributions.append((band_offset, first_strength))
+
+        return tuple(contributions)
+
+    def _blocked_downwind_m(self, geometry):
+        """Wind-direction distance of the first blocker in the corridor.
+
+        ``inf`` when nothing in the corridor breaks the train. Used to
+        keep lenticular clouds on the same side of the blocker as the
+        bands: clouds sit between bands, where a footprint check alone
+        would miss a ridge in the gap.
+        """
+        if (
+            self.wind_to_bearing_degrees is None
+            or not geometry.get("blockers")
+        ):
+            return float("inf")
+
+        wind_east, wind_north = self._vector(
+            self.wind_to_bearing_degrees,
+            1.0,
+        )
+        along_east, along_north = self._vector(
+            geometry["bearing_degrees"],
+            1.0,
+        )
+        cross_east, cross_north = self._vector(
+            geometry["bearing_degrees"] + 90.0,
+            1.0,
+        )
+        spacing = self.band_spacing_m
+        half_width_m = spacing * WAVE_BAND_HALF_WIDTH_FRACTION
+        half_length_m = geometry["half_length_m"]
+
+        # Corridor to the far edge of the last band. The cross axis is
+        # undirected (a ridge bearing may point either way along the
+        # ridge), so the interval runs from the crest line (0) to the
+        # signed far edge, whichever side the wind blows towards.
+        distance_m = spacing * WAVE_BAND_COUNT
+        center_east = wind_east * distance_m
+        center_north = wind_north * distance_m
+        center_along = center_east * along_east + center_north * along_north
+        center_cross = center_east * cross_east + center_north * cross_north
+        far_cross = center_cross + (
+            half_width_m if center_cross >= 0.0 else -half_width_m
+        )
+        cross_low = min(0.0, far_cross)
+        cross_high = max(0.0, far_cross)
+        along_low = min(-half_length_m, center_along - half_length_m)
+        along_high = max(half_length_m, center_along + half_length_m)
+
+        nearest_m = float("inf")
+
+        for _, east, north in geometry["blockers"]:
+            relative_east = east - geometry["east_m"]
+            relative_north = north - geometry["north_m"]
+            along_m = (
                 relative_east * along_east
                 + relative_north * along_north
             )
-            cross = (
+
+            if not along_low <= along_m <= along_high:
+                continue
+
+            cross_m = (
                 relative_east * cross_east
                 + relative_north * cross_north
             )
 
-            if abs(along) <= half_length_m and abs(cross) <= half_width_m:
+            if not cross_low <= cross_m <= cross_high:
+                continue
+
+            downwind_m = (
+                relative_east * wind_east
+                + relative_north * wind_north
+            )
+
+            if 0.0 < downwind_m < nearest_m:
+                nearest_m = downwind_m
+
+        return nearest_m
+
+    def _corridor_blocked_by_terrain(
+        self,
+        geometry,
+        center_east_m,
+        center_north_m,
+        half_width_m,
+        blockers,
+    ):
+        """Whether a blocker lies on the path from crest to this zone.
+
+        Checking only the zone's own footprint let the train pass
+        straight over a ridge that fell between the crest and the first
+        band, or in the gap between two bands. The corridor instead
+        spans the source segment up to the target zone's far edge; its
+        along-ridge range widens to cover both segments when the wind
+        is oblique to the ridge and the zone drifts along it.
+        """
+        if not blockers:
+            return False
+
+        along_east, along_north = self._vector(
+            geometry["bearing_degrees"],
+            1.0,
+        )
+        cross_east, cross_north = self._vector(
+            geometry["bearing_degrees"] + 90.0,
+            1.0,
+        )
+        half_length_m = geometry["half_length_m"]
+        relative_center_east = center_east_m - geometry["east_m"]
+        relative_center_north = center_north_m - geometry["north_m"]
+        center_along = (
+            relative_center_east * along_east
+            + relative_center_north * along_north
+        )
+        center_cross = (
+            relative_center_east * cross_east
+            + relative_center_north * cross_north
+        )
+        far_cross = center_cross + (
+            half_width_m if center_cross >= 0.0 else -half_width_m
+        )
+        cross_low = min(0.0, far_cross)
+        cross_high = max(0.0, far_cross)
+        along_low = min(-half_length_m, center_along - half_length_m)
+        along_high = max(half_length_m, center_along + half_length_m)
+
+        for _, east, north in blockers:
+            relative_east = east - geometry["east_m"]
+            relative_north = north - geometry["north_m"]
+            along_m = (
+                relative_east * along_east
+                + relative_north * along_north
+            )
+
+            if not along_low <= along_m <= along_high:
+                continue
+
+            cross_m = (
+                relative_east * cross_east
+                + relative_north * cross_north
+            )
+
+            if cross_low <= cross_m <= cross_high:
                 return True
 
         return False
@@ -1914,7 +2644,13 @@ class WaveMap:
             self.scan_visual_cells.append(view)
             self.scan_visual_by_key[key] = view
 
-            if view["valid"]:
+        # Blockers come from every sampled cell still retained, not only
+        # the current scan window: retained cells reach twice as far
+        # (see _extend_regional_scan), and a ridge just outside the
+        # +-10 km window was silently dropped from blocking even though
+        # its terrain was already known.
+        for cell in self.regional_cells.values():
+            if self._dry(cell):
                 self.blocking_cells.append(
                     (
                         cell["sample"]["elevation_msl_m"],
@@ -1932,7 +2668,9 @@ class WaveMap:
         if view is None:
             return
 
-        view["attempted"] = True
+        # A missed probe that will be retried is not "attempted" yet;
+        # the scan must not complete around a hole that is still filling.
+        view["attempted"] = bool(cell.get("attempted", True))
         view["valid"] = self._dry(cell)
 
         if view["valid"]:
@@ -1947,19 +2685,44 @@ class WaveMap:
 
     def _set_wind(self, weather):
         if not weather.available:
-            self.wind_to_bearing_degrees = None
-            self.wind_speed_mps = 0.0
-            self.wind_sample_label = "Unavailable"
+            # Keep the last wind for a moment. A single missed weather
+            # sample must not blank the geometry or raise a TypeError in
+            # the band builder.
+            if self.last_wind_to_bearing_degrees is not None:
+                self.wind_to_bearing_degrees = (
+                    self.last_wind_to_bearing_degrees
+                )
+                self.wind_speed_mps = self.last_wind_speed_mps
+                self.wind_sample_label = f"{self.last_wind_sample_label} (held)"
+            else:
+                self.wind_to_bearing_degrees = None
+                self.wind_speed_mps = 0.0
+                self.wind_sample_label = "Unavailable"
             return
 
-        sample = next(
-            (
-                item
-                for item in weather.vertical_wind_samples
-                if item["label"] == "Ridge proxy"
-            ),
-            None,
-        )
+        sample = self._wind_sample(weather, "Wave reference")
+
+        if (
+            sample is None
+            and self.last_wind_to_bearing_degrees is not None
+            and self.last_wind_sample_label.startswith("Wave reference")
+        ):
+            # The ridge-reference query missed this round. Hold the last
+            # reference wind instead of silently switching the geometry
+            # to the moving ridge proxy or the aircraft wind, either of
+            # which can jump the bands by a different height/location.
+            # (Only when the held wind really came from the reference:
+            # holding a stale proxy wind over a fresh proxy sample would
+            # never recover.)
+            self.wind_to_bearing_degrees = (
+                self.last_wind_to_bearing_degrees
+            )
+            self.wind_speed_mps = self.last_wind_speed_mps
+            self.wind_sample_label = f"{self.last_wind_sample_label} (held)"
+            return
+
+        if sample is None:
+            sample = self._wind_sample(weather, "Ridge proxy")
 
         if sample is None:
             self.wind_speed_mps = weather.wind_speed_mps
@@ -1973,6 +2736,124 @@ class WaveMap:
         self.wind_to_bearing_degrees = (
             direction + 180.0
         ) % 360.0
+        self.last_wind_to_bearing_degrees = self.wind_to_bearing_degrees
+        self.last_wind_speed_mps = self.wind_speed_mps
+        self.last_wind_sample_label = self.wind_sample_label
+
+    @staticmethod
+    def _wind_sample(weather, label):
+        return next(
+            (
+                item
+                for item in weather.vertical_wind_samples
+                if item["label"] == label
+            ),
+            None,
+        )
+
+    def _update_wave_reference(self, weather):
+        """Point the weather sampler at the strongest known ridge.
+
+        The sample keeps coming from the same ridge whether the glider is
+        inside the wave or still far outside it, so entering the wave no
+        longer changes the wind the wave is judged by.
+        """
+        reference = self._choose_wave_reference()
+        previous = self.wave_reference
+        self.wave_reference = reference
+        weather.wave_reference = reference
+
+        if reference is None:
+            self.wave_reference_source_id = None
+            return
+
+        if (
+            previous is None
+            or self._wave_reference_moved(previous, reference)
+        ):
+            # A different or relocated ridge means a fresh wind history
+            # there. Hold the steadiness gate open while it fills, like a
+            # reposition. The wind speed and direction checks still apply.
+            self.reposition_grace_seconds = max(
+                self.reposition_grace_seconds,
+                WAVE_REPOSITION_GRACE_SECONDS,
+            )
+
+        self.wave_reference_source_id = reference["source_id"]
+
+    def _wave_reference_moved(self, first, second):
+        if first["source_id"] != second["source_id"]:
+            return True
+
+        if (
+            abs(
+                first["altitude_msl_m"]
+                - second["altitude_msl_m"]
+            )
+            > WAVE_WIND_REFERENCE_ALTITUDE_TOLERANCE_M
+        ):
+            return True
+
+        return self._distance(
+            first["latitude"],
+            first["longitude"],
+            second["latitude"],
+            second["longitude"],
+        ) > WAVE_WIND_REFERENCE_DISTANCE_TOLERANCE_M
+
+    def _choose_wave_reference(self):
+        sources = [
+            source
+            for source in self.regional_sources
+            if not source.get("removing", False)
+            and source.get("crest_elevation_msl_m") is not None
+        ]
+
+        if not sources:
+            return None
+
+        sources.sort(
+            key=lambda source: (
+                source.get("state") == "active",
+                source.get("score", 0.0),
+            ),
+            reverse=True,
+        )
+        best = sources[0]
+        current = next(
+            (
+                source
+                for source in sources
+                if source["source_id"]
+                == self.wave_reference_source_id
+            ),
+            None,
+        )
+
+        # Stay with the ridge already being measured until another one is
+        # clearly stronger, so the history does not hop between ridges.
+        if (
+            current is not None
+            and current.get("score", 0.0)
+            >= 0.6 * best.get("score", 0.0)
+        ):
+            best = current
+
+        return {
+            "source_id": best["source_id"],
+            "latitude": best.get(
+                "target_latitude",
+                best["latitude"],
+            ),
+            "longitude": best.get(
+                "target_longitude",
+                best["longitude"],
+            ),
+            "altitude_msl_m": (
+                best["crest_elevation_msl_m"]
+                + RIDGE_TOP_PROXY_AGL_M
+            ),
+        }
 
     # Geodesy ------------------------------------------------------------
 

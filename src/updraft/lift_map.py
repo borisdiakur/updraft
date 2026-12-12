@@ -21,21 +21,122 @@ def smoothstep(value):
     return value * value * (3.0 - 2.0 * value)
 
 
-def zone_containment_factor(zone, east_m=0.0, north_m=0.0):
-    """How fully a wave zone covers a point (metres east/north of the glider)."""
+def _shape_at(shape, along_m):
+    """Centreline cross offset and width factor of a zone shape at ``along_m``.
+
+    Shape stations are ``(along_m, cross_m, width_factor)`` sorted by
+    along, relative to the zone centre. Outside the station range the
+    end station's values hold.
+    """
+    if along_m <= shape[0][0]:
+        return shape[0][1], shape[0][2]
+
+    # Stations are few (WaveMap.WAVE_SHAPE_MAX_STATIONS), so a scan
+    # beats rebuilding an index list on every call: the heat view
+    # evaluates this per grid cell.
+    lower_station = shape[0]
+
+    for upper_station in shape[1:]:
+        if along_m < upper_station[0]:
+            span = upper_station[0] - lower_station[0]
+
+            if span <= 0.0:
+                return upper_station[1], upper_station[2]
+
+            fraction = (along_m - lower_station[0]) / span
+
+            return (
+                lower_station[1]
+                + (upper_station[1] - lower_station[1]) * fraction,
+                lower_station[2]
+                + (upper_station[2] - lower_station[2]) * fraction,
+            )
+
+        lower_station = upper_station
+
+    return shape[-1][1], shape[-1][2]
+
+
+def _along_cross(zone, east_m, north_m):
+    """Point in the zone frame: along the bearing, and across it."""
     relative_east = east_m - zone["center_relative_east_m"]
     relative_north = north_m - zone["center_relative_north_m"]
     bearing = math.radians(zone["bearing_degrees"])
-    along = (
+
+    return (
         relative_east * math.sin(bearing)
-        + relative_north * math.cos(bearing)
-    )
-    cross = (
+        + relative_north * math.cos(bearing),
         relative_east * math.cos(bearing)
-        - relative_north * math.sin(bearing)
+        - relative_north * math.sin(bearing),
     )
-    half_length = max(1.0, zone.get("half_length_m", 1.0))
+
+
+def _centreline_cross(zone, along, cross):
+    """Cross distance to the zone centreline and the effective half width.
+
+    Relative to the bent crest shape when the zone carries one;
+    the straight axis and plain half width otherwise.
+    """
     half_width = max(1.0, zone.get("half_width_m", 1.0))
+    shape = zone.get("shape")
+
+    if shape and len(shape) >= 2:
+        cross_offset, width_factor = _shape_at(shape, along)
+        return cross - cross_offset, half_width * max(0.05, width_factor)
+
+    return cross, half_width
+
+
+def zone_centreline_cross(zone, east_m=0.0, north_m=0.0):
+    """``(cross_m, half_width_m)`` of a point relative to the centreline."""
+    along, cross = _along_cross(zone, east_m, north_m)
+    return _centreline_cross(zone, along, cross)
+
+
+def rotor_across(zone, east_m=0.0, north_m=0.0):
+    """Position across a rotor zone, -1 (upwind edge) to +1 (downwind).
+
+    A shaped zone measures from its bent centreline at the point's
+    along position; a shapeless zone keeps the wind projection from
+    the zone centre.
+    """
+    wind_east = zone.get("wind_east", 0.0)
+    wind_north = zone.get("wind_north", 0.0)
+    shape = zone.get("shape")
+
+    if shape and len(shape) >= 2:
+        cross, half_width = zone_centreline_cross(zone, east_m, north_m)
+        bearing = math.radians(zone["bearing_degrees"])
+        # Cross unit (bearing + 90 degrees) projected on the wind: how
+        # much of the centreline-relative cross distance is downwind.
+        cross_wind = (
+            math.cos(bearing) * wind_east
+            - math.sin(bearing) * wind_north
+        )
+        across = cross * cross_wind / max(1.0, half_width)
+    else:
+        downwind_m = (
+            (east_m - zone.get("center_relative_east_m", 0.0)) * wind_east
+            + (north_m - zone.get("center_relative_north_m", 0.0))
+            * wind_north
+        )
+        across = downwind_m / max(1.0, zone.get("half_width_m", 1.0))
+
+    return max(-1.0, min(1.0, across))
+
+
+def zone_containment_factor(zone, east_m=0.0, north_m=0.0):
+    """How fully a wave zone covers a point (metres east/north of the glider).
+
+    A zone carrying a ``shape`` (see ``WaveMap._band_shape``) contains a
+    point relative to the bent crest centreline at that along position,
+    with the half width scaled by the station width factor, instead of
+    relative to the straight zone axis. Zones without a shape keep the
+    plain rectangle.
+    """
+    along, cross = _along_cross(zone, east_m, north_m)
+    half_length = max(1.0, zone.get("half_length_m", 1.0))
+    cross, half_width = _centreline_cross(zone, along, cross)
 
     if abs(along) >= half_length or abs(cross) >= half_width:
         return 0.0
@@ -198,16 +299,7 @@ def wave_field(wave_map, settings, aircraft_agl_m, range_m, cell_m):
                     if factor <= 0.0:
                         continue
 
-                    downwind_m = (
-                        (cell_east - zone["center_relative_east_m"])
-                        * zone["wind_east"]
-                        + (cell_north - zone["center_relative_north_m"])
-                        * zone["wind_north"]
-                    )
-                    across = max(
-                        -1.0,
-                        min(1.0, downwind_m / max(1.0, zone["half_width_m"])),
-                    )
+                    across = rotor_across(zone, cell_east, cell_north)
                     value = (
                         -settings.wave_strength_mps
                         * settings.wave_rotor_strength_fraction

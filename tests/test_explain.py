@@ -236,7 +236,21 @@ class TestExplainWaves(unittest.TestCase):
             eligible=False,
             message="wind direction spread 30 deg; limit 20 deg",
         )
-        self.assertIn("direction", lines[0][1])
+        self.assertIn("30 deg", lines[0][1])
+        self.assertIn("20 deg", lines[0][1])
+        self.assertIn("30 s", lines[0][1])
+        self.assertNotIn("gusty", lines[0][1].lower())
+
+    def test_gusty_wind_reports_the_measured_spread(self):
+        lines = waves(
+            [self.source()],
+            eligible=False,
+            message="wind speed spread 5.6 m/s; limit 4.0 m/s",
+        )
+        self.assertIn("5.6 m/s", lines[0][1])
+        self.assertIn("4.0 m/s", lines[0][1])
+        self.assertIn("30 s", lines[0][1])
+        self.assertNotIn("gusty", lines[0][1].lower())
 
 
 class TestDevFlag(unittest.TestCase):

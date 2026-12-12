@@ -118,6 +118,42 @@ class TestLenticularCloudRenderer(unittest.TestCase):
         self.assertEqual(len(renderer.instances), 0)
         self.assertEqual(len(self.fake_xp.destroyed), 2)
 
+    def test_clouds_beyond_blocking_terrain_are_not_shown(self):
+        renderer = LenticularCloudRenderer()
+        settings = Settings()
+        settings.lenticular_clouds_enabled = True
+
+        source = {
+            "source_id": 1,
+            "state": "active",
+            "render_strength": 1.0,
+            "crest_elevation_msl_m": 1500.0,
+            "latitude": 47.0,
+            "longitude": 11.0,
+            "bearing_degrees": 180.0,
+            # The train breaks 5 km downwind: first cloud (3.75 km)
+            # stays, second (8.75 km) must not appear.
+            "blocked_downwind_m": 5000.0,
+        }
+        wave_map = types.SimpleNamespace(
+            regional_sources=[source],
+            wind_to_bearing_degrees=90.0,
+            lenticular_distances=lambda: (3750.0, 8750.0),
+        )
+        weather = types.SimpleNamespace(
+            available=True, cloud_layers=[]
+        )
+
+        renderer.update(wave_map, weather, settings)
+        self.assertEqual(len(renderer.instances), 1)
+
+        # The blocker moves in front of the first cloud too: the
+        # existing instance must be destroyed, not left frozen.
+        source["blocked_downwind_m"] = 1000.0
+        renderer.update(wave_map, weather, settings)
+        self.assertEqual(len(renderer.instances), 0)
+        self.assertEqual(len(self.fake_xp.destroyed), 1)
+
 
 def _wave_source(source_id, latitude=47.0):
     return {
@@ -620,3 +656,50 @@ class TestLiftHeatDisplay(unittest.TestCase):
         draw_list, _ = self.draw(True)
         self.assertTrue(draw_list.add_circle.called)
         self.assertTrue(draw_list.add_text.called)
+
+
+class TestWaveShapeDisplay(unittest.TestCase):
+    def _band(self, shape=None):
+        band = {
+            "kind": "Lift",
+            "strength": 1.0,
+            "center_relative_east_m": 0.0,
+            "center_relative_north_m": 0.0,
+            "bearing_degrees": 0.0,
+            "half_length_m": 3000.0,
+            "half_width_m": 1000.0,
+        }
+        if shape is not None:
+            band["shape"] = shape
+        return band
+
+    def _draw(self, bands):
+        panel = ControlPanel()
+        draw_list = mock.MagicMock()
+        wave_map = types.SimpleNamespace(
+            wave_bands=bands, rotor_zones=[], altitude_factor=1.0
+        )
+
+        with mock.patch("updraft.ui.imgui", mock.MagicMock()):
+            panel.draw_wave_geometry(
+                draw_list, 0.0, 0.0, 0.05, wave_map, 0.0
+            )
+
+        return draw_list
+
+    def test_shaped_band_draws_station_outline_not_box(self):
+        shape = (
+            (-3000.0, 0.0, 0.25),
+            (0.0, 900.0, 1.0),
+            (3000.0, 0.0, 0.25),
+        )
+        draw_list = self._draw([self._band(shape)])
+
+        # Upper edge stations plus lower edge stations, closed: one
+        # segment per outline vertex, not the box's four.
+        self.assertEqual(draw_list.add_line.call_count, 2 * len(shape))
+
+    def test_shapeless_band_keeps_box_outline(self):
+        draw_list = self._draw([self._band()])
+
+        self.assertEqual(draw_list.add_line.call_count, 4)

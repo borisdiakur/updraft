@@ -12,6 +12,7 @@ candidate that is drawn but currently lifts nothing.
 """
 
 import math
+import re
 
 from .constants import (
     WAVE_BAND_SPACING_MIN_M,
@@ -19,8 +20,13 @@ from .constants import (
     WAVE_MIN_CROSSWIND_MPS,
     WAVE_ROTOR_FULL_AGL_M,
     WAVE_ROTOR_TOP_AGL_M,
+    WAVE_WIND_HISTORY_SECONDS,
 )
-from .lift_map import edge_fade_start_m, zone_containment_factor
+from .lift_map import (
+    edge_fade_start_m,
+    rotor_across,
+    zone_containment_factor,
+)
 from .thermal_map import core_lift_factor, thermal_intensity
 
 LOW_ENVIRONMENT_FACTOR = 0.6
@@ -48,8 +54,18 @@ WAVE_ENVIRONMENT_REASONS = (
     ("convective climb", "Thermals are active; wave lift is held off."),
     ("collecting wind", "Measuring the wind; wave lift starts shortly."),
     ("wind history", "Measuring the wind; wave lift starts shortly."),
-    ("wind speed spread", "Wind speed is too gusty for a wave."),
-    ("wind direction spread", "Wind direction keeps changing: no steady wave."),
+    ("wind speed spread", "Wind speed keeps changing: no steady wave."),
+    (
+        "wind direction spread",
+        "Wind keeps changing direction: no steady wave.",
+    ),
+)
+
+SPEED_SPREAD_MESSAGE = re.compile(
+    r"wind speed spread ([\d.]+) m/s; limit ([\d.]+) m/s"
+)
+DIRECTION_SPREAD_MESSAGE = re.compile(
+    r"wind direction spread ([\d.]+) deg; limit ([\d.]+) deg"
 )
 
 
@@ -547,16 +563,7 @@ def _wave_zone_at_glider(wave_map, settings, aircraft_state, dev_mode):
         if factor <= 0.0:
             continue
 
-        downwind_m = (
-            -zone.get("center_relative_east_m", 0.0)
-            * zone.get("wind_east", 0.0)
-            - zone.get("center_relative_north_m", 0.0)
-            * zone.get("wind_north", 0.0)
-        )
-        across = max(
-            -1.0,
-            min(1.0, downwind_m / max(1.0, zone.get("half_width_m", 1.0))),
-        )
+        across = rotor_across(zone)
         profile = math.sin(0.5 * math.pi * across) * factor
         value = (
             -settings.wave_strength_mps
@@ -766,6 +773,24 @@ def _wave_without_geometry(settings, wave_map, dev_mode):
 
 
 def _wave_environment(message):
+    speed = SPEED_SPREAD_MESSAGE.match(message)
+
+    if speed:
+        return (
+            f"Wind speed varied by {float(speed.group(1)):.1f} m/s over "
+            f"the last {WAVE_WIND_HISTORY_SECONDS:.0f} s; the wave limit "
+            f"is {float(speed.group(2)):.1f} m/s."
+        )
+
+    direction = DIRECTION_SPREAD_MESSAGE.match(message)
+
+    if direction:
+        return (
+            f"Wind direction varied by {float(direction.group(1)):.0f} deg "
+            f"over the last {WAVE_WIND_HISTORY_SECONDS:.0f} s; the wave "
+            f"limit is {float(direction.group(2)):.0f} deg."
+        )
+
     for key, text in WAVE_ENVIRONMENT_REASONS:
         if message.startswith(key):
             return text

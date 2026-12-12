@@ -1273,15 +1273,11 @@ class ControlPanel:
                     .08 + .87 * strength,
                 )
             )
-            self.draw_oriented_box(
+            self.draw_zone_outline(
                 draw_list,
                 cx,
                 cy,
-                band["center_relative_east_m"],
-                band["center_relative_north_m"],
-                band["bearing_degrees"],
-                band["half_length_m"],
-                band["half_width_m"],
+                band,
                 heading,
                 scale,
                 colour,
@@ -1299,15 +1295,11 @@ class ControlPanel:
                 .10,
                 .10 + .80 * strength,
             )
-            self.draw_oriented_box(
+            self.draw_zone_outline(
                 draw_list,
                 cx,
                 cy,
-                zone["center_relative_east_m"],
-                zone["center_relative_north_m"],
-                zone["bearing_degrees"],
-                zone["half_length_m"],
-                zone["half_width_m"],
+                zone,
                 heading,
                 scale,
                 colour,
@@ -1623,6 +1615,119 @@ class ControlPanel:
                 grid,
                 num_segments=48,
                 thickness=1.0,
+            )
+
+    def draw_zone_outline(
+        self,
+        draw_list,
+        cx,
+        cy,
+        zone,
+        heading,
+        scale,
+        colour,
+        thickness,
+    ):
+        """Wave band/rotor outline: the crest-shaped ribbon when the zone
+        carries a shape, the plain oriented box otherwise."""
+        shape = zone.get("shape")
+
+        if shape and len(shape) >= 2:
+            self.draw_oriented_shape(
+                draw_list,
+                cx,
+                cy,
+                zone["center_relative_east_m"],
+                zone["center_relative_north_m"],
+                zone["bearing_degrees"],
+                zone.get("half_width_m", 1.0),
+                shape,
+                heading,
+                scale,
+                colour,
+                thickness,
+            )
+            return
+
+        self.draw_oriented_box(
+            draw_list,
+            cx,
+            cy,
+            zone["center_relative_east_m"],
+            zone["center_relative_north_m"],
+            zone["bearing_degrees"],
+            zone["half_length_m"],
+            zone["half_width_m"],
+            heading,
+            scale,
+            colour,
+            thickness,
+        )
+
+    def draw_oriented_shape(
+        self,
+        draw_list,
+        cx,
+        cy,
+        east,
+        north,
+        bearing,
+        half_width,
+        shape,
+        heading,
+        scale,
+        colour,
+        thickness,
+    ):
+        """Outline of a shaped zone: ``(along, cross, width_factor)``
+        stations in the zone frame, widened by half_width per station --
+        the same centreline and widths the force containment uses."""
+        along_east, along_north = self.vector_for_bearing(bearing, 1.0)
+        cross_east, cross_north = self.vector_for_bearing(
+            bearing + 90.0,
+            1.0,
+        )
+        upper = []
+        lower = []
+
+        for along, cross, width_factor in shape:
+            station_east = east + along_east * along + cross_east * cross
+            station_north = (
+                north + along_north * along + cross_north * cross
+            )
+            station_half_width = half_width * max(0.05, width_factor)
+            upper.append(
+                self.map_point(
+                    cx,
+                    cy,
+                    station_east + cross_east * station_half_width,
+                    station_north + cross_north * station_half_width,
+                    heading,
+                    scale,
+                )
+            )
+            lower.append(
+                self.map_point(
+                    cx,
+                    cy,
+                    station_east - cross_east * station_half_width,
+                    station_north - cross_north * station_half_width,
+                    heading,
+                    scale,
+                )
+            )
+
+        outline = upper + lower[::-1]
+
+        for index, start in enumerate(outline):
+            end = outline[(index + 1) % len(outline)]
+            draw_list.add_line(
+                start[0],
+                start[1],
+                end[0],
+                end[1],
+                colour,
+                thickness=thickness,
             )
 
     def draw_oriented_box(

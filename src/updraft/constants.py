@@ -14,6 +14,30 @@ WAVE_WIND_HISTORY_SECONDS = 30.0
 WAVE_WIND_MIN_HISTORY_SECONDS = 20.0
 WAVE_WIND_MAX_SPEED_RANGE_MPS = 4.0
 WAVE_WIND_MAX_DIRECTION_SPREAD_DEGREES = 20.0
+# Steadiness ignores this share of the most extreme wind samples at each
+# end of the window, so a single gust, ridge crossing or weather reload
+# cannot close the gate on its own. The gate only opens with enough
+# samples for the trimmed spread to mean something.
+WAVE_WIND_ROBUST_FRACTION = 0.10
+WAVE_WIND_ROBUST_MIN_SAMPLES = 8
+# A jump this large between two one-second samples is a weather reload or
+# a reposition, not a wind trend, so the history restarts instead of
+# complaining about gusty wind.
+WAVE_WIND_JUMP_SPEED_MPS = 6.0
+WAVE_WIND_JUMP_DIRECTION_DEGREES = 45.0
+# A ridge reference must move this much before its wind history restarts.
+# The altitude tolerance matches the terrain crest band, so ordinary
+# re-detection noise does not look like a different ridge.
+WAVE_WIND_REFERENCE_ALTITUDE_TOLERANCE_M = 300.0
+WAVE_WIND_REFERENCE_DISTANCE_TOLERANCE_M = 1000.0
+# A bad or missing weather report is tolerated this long before the wave
+# data is thrown away. One missed query used to stop wave lift for the
+# whole 30 s wind window.
+WEATHER_SAMPLE_FAILURE_GRACE_SECONDS = 3.0
+# A gate that is already open keeps applying lift until a new reason to
+# close has lasted this long. This stops a single precipitation sample or
+# an outlier in the wind window from flashing the wave on and off.
+WAVE_ENVIRONMENT_CONFIRM_SECONDS = 4.0
 
 TERRAIN_GRID_HALF_SIZE = 1
 TERRAIN_GRID_SPACING_M = 250.0
@@ -190,6 +214,9 @@ CLOUD_THERMAL_STRATUS_SCATTERED_COVERAGE_PERCENT = 40.0
 WAVE_REGIONAL_HALF_SIZE_CELLS = 20
 WAVE_REGIONAL_SPACING_M = 500.0
 WAVE_REGIONAL_PROBES_PER_TICK = 6
+# A probe can miss while scenery is still loading. Retry the cell on the
+# next pass instead of writing it off as "no terrain" forever.
+WAVE_REGIONAL_PROBE_MAX_ATTEMPTS = 3
 WAVE_REGIONAL_RETENTION_M = 25000.0
 WAVE_MAX_SOURCES = 3
 # A crest is a line, so the same ridge keeps being the same source
@@ -247,6 +274,12 @@ WAVE_SPAN_STRENGTH_FLOOR = 0.6
 WAVE_GROUP_MAX_GAP_M = 6000.0
 WAVE_GROUP_MAX_CROSS_M = 5000.0
 WAVE_PRIMARY_DECAY_FACTOR = 0.72
+# A downstream crest near a whole wavelength from an upwind crest is
+# re-forced by the incoming wave (see WaveMap._upstream_reinforcement):
+# the decayed upstream contribution is added to the downstream train.
+# Capping the total at the single-ridge envelope keeps re-forcing
+# inside the force range the settings were tuned for.
+WAVE_REINFORCED_STRENGTH_MAX = 1.0
 WAVE_MAX_CONVECTIVE_CLIMB_MPS = 2.5
 WAVE_MAX_PRECIPITATION_RATE = 0.05
 WAVE_ALTITUDE_MINIMUM_AGL_M = 150.0
@@ -262,7 +295,23 @@ WAVE_ZONE_CORE_ALONG_FRACTION = 0.5
 WAVE_ZONE_CORE_CROSS_FRACTION = 0.4
 WAVE_BAND_HALF_LENGTH_M = 1500.0
 WAVE_BAND_MAX_HALF_LENGTH_M = 10000.0
+# Zone outline shape: stations along the crest that forced the wave, so a
+# band/rotor follows the bend of its ridge instead of a straight rectangle.
+# A station is (along_m, cross_m, width_factor) in the crest axis frame,
+# relative to the zone centre; every band of a train shares the shape, as
+# the bands are the crest shape translated downwind. The width factor
+# narrows where the crest's lee drop is weak, and the ends taper: the
+# existing along/cross fades already make the rectangle's corners and ends
+# nearly strengthless, so the drawn outline tapers to match the force.
+WAVE_SHAPE_MAX_STATIONS = 17
+WAVE_SHAPE_STRENGTH_WIDTH_MIN = 0.65
+WAVE_SHAPE_END_TAPER_START_FRACTION = 0.70
+WAVE_SHAPE_END_WIDTH_FRACTION = 0.25
 WAVE_BLOCKING_ABOVE_CREST_M = 150.0
+# A newly scanned cell must keep blocking the first lift band this long
+# before the wave is dropped. New terrain appears while the regional scan
+# slides, and a single cell used to delete the whole wave instantly.
+WAVE_BLOCKING_CONFIRM_SECONDS = 6.0
 WAVE_DETECTION_WIND_CHANGE_DEGREES = 15.0
 WAVE_DETECTION_MIN_INTERVAL_SECONDS = 10.0
 WAVE_DETECTION_MAX_ELAPSED_SECONDS = 10.0

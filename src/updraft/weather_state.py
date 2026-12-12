@@ -10,7 +10,13 @@ from .constants import (
     RIDGE_TOP_PROXY_AGL_M,
     SURFACE_WIND_SAMPLE_AGL_M,
     THERMAL_ATMOSPHERE_LAPSE_C_PER_M,
+    WAVE_REPOSITION_JUMP_M,
     WAVE_WIND_HISTORY_SECONDS,
+    WAVE_WIND_JUMP_DIRECTION_DEGREES,
+    WAVE_WIND_JUMP_SPEED_MPS,
+    WAVE_WIND_REFERENCE_ALTITUDE_TOLERANCE_M,
+    WAVE_WIND_REFERENCE_DISTANCE_TOLERANCE_M,
+    WEATHER_SAMPLE_FAILURE_GRACE_SECONDS,
 )
 from .solar import calculate_solar_position
 
@@ -36,10 +42,14 @@ class WeatherState:
         self.vertical_wind_samples = []
         self.wave_wind_history = []
         self.wave_wind_history_age_seconds = 0.0
+        self.last_wave_wind_position = None
+        self.last_wave_reference = None
+        self.wave_reference = None
         self.ground_msl_m = 0.0
         self.surface_sample_msl_m = 0.0
         self.ridge_proxy_msl_m = 0.0
         self.time_since_update = ENVIRONMENT_SAMPLE_INTERVAL_SECONDS
+        self.weather_failure_seconds = 0.0
         self.local_time_hours = 0.0
         self.local_time_seconds = 0.0
         self.local_day_index = None
@@ -76,6 +86,7 @@ class WeatherState:
             self.message = "Waiting for valid aircraft position."
             self.nearby_samples = []
             self.vertical_wind_samples = []
+            self.weather_failure_seconds = 0.0
             self.clear_wave_wind_history()
             self.clear_solar_position()
             return
@@ -120,6 +131,8 @@ class WeatherState:
     def clear_wave_wind_history(self):
         self.wave_wind_history = []
         self.wave_wind_history_age_seconds = 0.0
+        self.last_wave_wind_position = None
+        self.last_wave_reference = None
 
     def update_solar_position(self, latitude, longitude):
         self.clear_solar_position()
@@ -164,12 +177,30 @@ class WeatherState:
             "aircraft",
         )
         if aircraft_weather is None:
+            self.weather_failure_seconds += max(
+                0.0,
+                sample_elapsed_seconds,
+            )
+            if (
+                self.weather_failure_seconds
+                < WEATHER_SAMPLE_FAILURE_GRACE_SECONDS
+            ):
+                # One missed query is not a weather change. Keep the last
+                # report and the wind window, so a transient simulator
+                # hiccup does not stop wave lift for 20-30 seconds.
+                self.message = (
+                    "Weather sample missed; keeping the last report."
+                )
+                return
+
             self.available = False
             self.message = "No local weather data available."
             self.nearby_samples = []
             self.vertical_wind_samples = []
             self.clear_wave_wind_history()
             return
+
+        self.weather_failure_seconds = 0.0
 
         self.wind_direction_degrees = aircraft_weather.wind_dir_alt
         self.wind_speed_mps = aircraft_weather.wind_spd_alt
@@ -199,7 +230,11 @@ class WeatherState:
             altitude_msl_m,
             aircraft_weather,
         )
-        self.record_wave_wind_sample(sample_elapsed_seconds)
+        self.record_wave_wind_sample(
+            sample_elapsed_seconds,
+            latitude,
+            longitude,
+        )
         self.available = True
         weather_message = (
             "Local detailed weather available."
@@ -216,34 +251,160 @@ class WeatherState:
         )
         self.message = f"{weather_message} {solar_message}"
 
-    def record_wave_wind_sample(self, elapsed_seconds):
+    def record_wave_wind_sample(
+        self,
+        elapsed_seconds,
+        latitude,
+        longitude,
+    ):
+        # The age clock advances even when no usable sample arrives, so a
+        # stale history ages out instead of freezing forever.
+        self.wave_wind_history_age_seconds += max(0.0, elapsed_seconds)
         sample = next(
             (
                 item
                 for item in self.vertical_wind_samples
-                if item["label"] == "Ridge proxy"
+                if item["label"] == "Wave reference"
             ),
             None,
         )
+        if sample is None and self.wave_reference is None:
+            sample = next(
+                (
+                    item
+                    for item in self.vertical_wind_samples
+                    if item["label"] == "Ridge proxy"
+                ),
+                None,
+            )
         if sample is None:
-            direction = self.wind_direction_degrees
-            speed = self.wind_speed_mps
-            label = "Aircraft fallback"
-        else:
-            direction = sample["wind_direction_degrees"]
-            speed = sample["wind_speed_mps"]
-            label = sample["label"]
+            # Never mix the wind at the glider with the wind at the ridge:
+            # the altitude difference alone would look like gustiness. A
+            # missing sample at a known ridge also keeps the existing
+            # window instead of jumping to a different measurement site.
+            self.trim_wave_wind_history()
+            return
 
-        self.wave_wind_history_age_seconds += max(0.0, elapsed_seconds)
-        self.wave_wind_history.append(
-            {
-                "age_seconds": self.wave_wind_history_age_seconds,
-                "wind_direction_degrees": direction % 360.0,
-                "wind_speed_mps": max(0.0, speed),
-                "label": label,
+        reference = None
+        if sample["label"] == "Wave reference":
+            reference = {
+                "source_id": sample.get("reference_source_id"),
+                "latitude": sample.get("reference_latitude"),
+                "longitude": sample.get("reference_longitude"),
+                "altitude_msl_m": sample.get("altitude_msl_m"),
             }
-        )
+
+        if self._wave_reference_changed(reference):
+            self.wave_wind_history = []
+
+        self.last_wave_reference = reference
+
+        if self._wave_wind_position_jumped(latitude, longitude):
+            self.wave_wind_history = []
+
+        self.last_wave_wind_position = (latitude, longitude)
+        record = {
+            "age_seconds": self.wave_wind_history_age_seconds,
+            "wind_direction_degrees": (
+                sample["wind_direction_degrees"] % 360.0
+            ),
+            "wind_speed_mps": max(0.0, sample["wind_speed_mps"]),
+            "altitude_msl_m": sample.get("altitude_msl_m"),
+            "label": sample["label"],
+        }
+
+        if self.wave_wind_history and self._wave_wind_jumped(
+            self.wave_wind_history[-1],
+            record,
+        ):
+            # X-Plane reloads weather in steps. Restart the window instead
+            # of reporting the step itself as an unsteady wind.
+            self.wave_wind_history = []
+
+        self.wave_wind_history.append(record)
         self.trim_wave_wind_history()
+
+    def _wave_wind_position_jumped(self, latitude, longitude):
+        if self.last_wave_wind_position is None:
+            return False
+
+        last_latitude, last_longitude = self.last_wave_wind_position
+
+        return self._horizontal_distance_m(
+            {
+                "latitude": last_latitude,
+                "longitude": last_longitude,
+            },
+            {"latitude": latitude, "longitude": longitude},
+        ) > WAVE_REPOSITION_JUMP_M
+
+    @staticmethod
+    def _horizontal_distance_m(first, second):
+        if (
+            first.get("latitude") is None
+            or first.get("longitude") is None
+            or second.get("latitude") is None
+            or second.get("longitude") is None
+        ):
+            return 0.0
+
+        north_m = (
+            second["latitude"] - first["latitude"]
+        ) * METERS_PER_DEGREE_LATITUDE
+        east_m = (
+            (second["longitude"] - first["longitude"])
+            * METERS_PER_DEGREE_LATITUDE
+            * math.cos(math.radians(second["latitude"]))
+        )
+
+        return math.hypot(east_m, north_m)
+
+    def _wave_wind_jumped(self, previous, sample):
+        if (
+            abs(
+                sample["wind_speed_mps"]
+                - previous["wind_speed_mps"]
+            )
+            > WAVE_WIND_JUMP_SPEED_MPS
+        ):
+            return True
+
+        return (
+            self._angle_difference_degrees(
+                sample["wind_direction_degrees"],
+                previous["wind_direction_degrees"],
+            )
+            > WAVE_WIND_JUMP_DIRECTION_DEGREES
+        )
+
+    def _wave_reference_changed(self, reference):
+        previous = self.last_wave_reference
+
+        if reference is None or previous is None:
+            return reference is not previous
+
+        altitude = reference["altitude_msl_m"]
+        previous_altitude = previous["altitude_msl_m"]
+
+        if reference["source_id"] != previous["source_id"]:
+            return True
+
+        if (
+            altitude is not None
+            and previous_altitude is not None
+            and abs(altitude - previous_altitude)
+            > WAVE_WIND_REFERENCE_ALTITUDE_TOLERANCE_M
+        ):
+            return True
+
+        return self._horizontal_distance_m(
+            reference,
+            previous,
+        ) > WAVE_WIND_REFERENCE_DISTANCE_TOLERANCE_M
+
+    @staticmethod
+    def _angle_difference_degrees(first, second):
+        return abs((first - second + 180.0) % 360.0 - 180.0)
 
     def trim_wave_wind_history(self):
         cutoff = (
@@ -309,7 +470,39 @@ class WeatherState:
                 ),
             ),
         ]
+        samples.append(self.wave_reference_sample())
+
         return [sample for sample in samples if sample is not None]
+
+    def wave_reference_sample(self):
+        """Wind at the detected ridge, sampled wherever the glider is.
+
+        X-Plane answers weather queries world-wide, so the wave gets the
+        same reference wind whether the glider is already inside it or
+        still approaching from outside.
+        """
+        reference = self.wave_reference
+
+        if reference is None:
+            return None
+
+        sample = self.build_wind_sample(
+            "Wave reference",
+            reference["altitude_msl_m"],
+            self.get_weather_at_location(
+                reference["latitude"],
+                reference["longitude"],
+                reference["altitude_msl_m"],
+                "wave reference",
+            ),
+        )
+
+        if sample is not None:
+            sample["reference_source_id"] = reference.get("source_id")
+            sample["reference_latitude"] = reference["latitude"]
+            sample["reference_longitude"] = reference["longitude"]
+
+        return sample
 
     def build_wind_sample(self, label, altitude_msl_m, weather):
         if weather is None:

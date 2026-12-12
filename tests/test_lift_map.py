@@ -5,7 +5,12 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from updraft.lift_map import lift_field, zone_containment_factor
+from updraft.lift_map import (
+    lift_field,
+    rotor_across,
+    zone_centreline_cross,
+    zone_containment_factor,
+)
 from updraft.settings import Settings
 
 RANGE_M = 2000.0
@@ -33,8 +38,8 @@ def thermal(east_m, north_m):
     }
 
 
-def wave_band(kind, east_m, strength=1.0):
-    return {
+def wave_band(kind, east_m, strength=1.0, shape=None):
+    band = {
         "kind": kind,
         "strength": strength,
         "center_relative_east_m": east_m,
@@ -42,7 +47,12 @@ def wave_band(kind, east_m, strength=1.0):
         "bearing_degrees": 0.0,
         "half_length_m": 1500.0,
         "half_width_m": 300.0,
+        "wind_east": 1.0,
+        "wind_north": 0.0,
     }
+    if shape is not None:
+        band["shape"] = shape
+    return band
 
 
 class TestLiftField(unittest.TestCase):
@@ -95,6 +105,48 @@ class TestLiftField(unittest.TestCase):
         band = wave_band("Lift", 0.0)
         self.assertGreater(zone_containment_factor(band, 0.0, 0.0), 0.9)
         self.assertEqual(zone_containment_factor(band, 2000.0, 0.0), 0.0)
+
+    def test_shaped_zone_follows_bent_centreline(self):
+        # Bearing 0: along is north, cross is east. The centreline bends
+        # 1000 m east at the middle, far outside the 300 m half width.
+        shape = ((-1500.0, 0.0, 1.0), (0.0, 1000.0, 1.0), (1500.0, 0.0, 1.0))
+        band = wave_band("Lift", 0.0, shape=shape)
+
+        # On the bend: inside the shaped zone, outside the rectangle.
+        self.assertGreater(zone_containment_factor(band, 1000.0, 0.0), 0.9)
+        # On the straight axis at the middle: inside the rectangle,
+        # outside the shaped zone.
+        self.assertEqual(zone_containment_factor(band, 0.0, 0.0), 0.0)
+        # At the ends the shape rejoins the straight axis.
+        self.assertGreater(zone_containment_factor(band, 0.0, -1400.0), 0.0)
+
+    def test_shaped_zone_width_factor_narrows_the_zone(self):
+        shape = ((-1500.0, 0.0, 0.3), (0.0, 0.0, 1.0), (1500.0, 0.0, 0.3))
+        band = wave_band("Lift", 0.0, shape=shape)
+
+        # Near the tapered end the effective half width is ~100 m, so a
+        # point 200 m off the centreline is outside though the plain
+        # rectangle (300 m) would contain it.
+        self.assertEqual(zone_containment_factor(band, 200.0, 1400.0), 0.0)
+        self.assertGreater(zone_containment_factor(band, 50.0, 1400.0), 0.0)
+
+    def test_rotor_across_measures_from_centreline(self):
+        shape = ((-1500.0, 0.0, 1.0), (0.0, 1000.0, 1.0), (1500.0, 0.0, 1.0))
+        band = wave_band("Rotor", 0.0, shape=shape)
+
+        # On the bend the point is on the centreline: across is zero,
+        # where the straight-axis wind projection would saturate.
+        self.assertAlmostEqual(rotor_across(band, 1000.0, 0.0), 0.0)
+        cross, half_width = zone_centreline_cross(band, 1000.0, 0.0)
+        self.assertAlmostEqual(cross, 0.0)
+        self.assertAlmostEqual(half_width, 300.0)
+        # Downwind of the bend (east is downwind here) is positive.
+        self.assertAlmostEqual(rotor_across(band, 1300.0, 0.0), 1.0)
+
+        # Shapeless zones keep the legacy centre projection.
+        plain = wave_band("Rotor", 0.0)
+        self.assertAlmostEqual(rotor_across(plain, 300.0, 0.0), 1.0)
+        self.assertAlmostEqual(rotor_across(plain, -300.0, 0.0), -1.0)
 
 
 if __name__ == "__main__":

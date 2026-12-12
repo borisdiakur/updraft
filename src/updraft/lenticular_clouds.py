@@ -130,6 +130,15 @@ class LenticularCloudRenderer:
                 (1, first_distance_m),
                 (2, second_distance_m),
             ):
+                # A cloud at or beyond the terrain/crest that breaks
+                # this train must not be shown, even though the source
+                # itself is still eligible. WaveMap records that cutoff
+                # in wind-direction metres from the crest.
+                if distance_m >= source.get(
+                    "blocked_downwind_m", float("inf")
+                ):
+                    continue
+
                 key = (source_id, cloud_index)
                 instance = self.instances.get(key)
 
@@ -170,16 +179,24 @@ class LenticularCloudRenderer:
             if key in active_keys:
                 continue
 
-            source_id, _ = key
+            source_id, cloud_index = key
             source = self._source_by_id(
                 wave_map.regional_sources,
                 source_id,
             )
+            cloud_distances_m = {
+                1: first_distance_m,
+                2: second_distance_m,
+            }
 
             if (
                 source is not None
                 and source.get("render_strength", 0.0)
                 > LENTICULAR_REMOVE_MIN_SOURCE_STRENGTH
+                and cloud_distances_m.get(
+                    cloud_index, float("inf")
+                )
+                < source.get("blocked_downwind_m", float("inf"))
             ):
                 continue
 

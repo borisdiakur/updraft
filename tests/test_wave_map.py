@@ -7,8 +7,11 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from updraft.constants import (
+    RIDGE_TOP_PROXY_AGL_M,
     WAVE_ALTITUDE_FULL_STRENGTH_AGL_M,
     WAVE_ALTITUDE_TOP_M,
+    WAVE_REGIONAL_PROBE_MAX_ATTEMPTS,
+    WAVE_SHAPE_MAX_STATIONS,
     WAVE_WIND_MAX_DIRECTION_SPREAD_DEGREES,
     WAVE_WIND_MAX_SPEED_RANGE_MPS,
     WAVE_WIND_MIN_HISTORY_SECONDS,
@@ -46,6 +49,19 @@ def make_wave_weather(**overrides):
     for k, v in overrides.items():
         setattr(weather, k, v)
     return weather
+
+
+def wind_history(speeds, directions):
+    return [
+        {
+            "age_seconds": float(index),
+            "wind_speed_mps": speed,
+            "wind_direction_degrees": direction,
+        }
+        for index, (speed, direction) in enumerate(
+            zip(speeds, directions)
+        )
+    ]
 
 
 class RidgeTerrain:
@@ -116,23 +132,39 @@ class TestWaveMap(unittest.TestCase):
         self.assertAlmostEqual(wmap._direction_spread_degrees([350.0, 10.0]), 20.0)
         self.assertAlmostEqual(wmap._direction_spread_degrees([90.0]), 0.0)
 
+    def _assess_sustained(self, wmap, weather, seconds=10.0):
+        # One call sets the close reason, later calls accumulate the
+        # confirmation time, so assess for longer than the confirm window.
+        steps = int(seconds) + 2
+        for _ in range(steps):
+            wmap._assess_environment(weather, elapsed_seconds=1.0)
+
     def test_environment_gating_rules(self):
         wmap = WaveMap()
 
         wmap._assess_environment(make_wave_weather())
         self.assertTrue(wmap.environment_eligible)
 
-        wmap._assess_environment(make_wave_weather(precipitation_on_aircraft_ratio=0.1))
-        self.assertFalse(wmap.environment_eligible)
-
+        # Precipitation on the airframe is a visual effect; it used to
+        # close the gate (and read as "rain") whenever it was nonzero.
         wmap._assess_environment(
+            make_wave_weather(precipitation_on_aircraft_ratio=0.1)
+        )
+        self.assertTrue(wmap.environment_eligible)
+
+        wmap = WaveMap()
+        wmap._assess_environment(make_wave_weather())
+        self.assertTrue(wmap.environment_eligible)
+        self._assess_sustained(
+            wmap,
             make_wave_weather(
                 cloud_layers=[{"type": "Cumulonimbus", "coverage_percent": 10.0}]
-            )
+            ),
         )
         self.assertFalse(wmap.environment_eligible)
 
-        wmap._assess_environment(
+        self._assess_sustained(
+            wmap,
             make_wave_weather(
                 wave_wind_history=[
                     {"age_seconds": 0.0, "wind_direction_degrees": 270.0, "wind_speed_mps": 10.0},
@@ -142,11 +174,12 @@ class TestWaveMap(unittest.TestCase):
                         "wind_speed_mps": 10.0 + WAVE_WIND_MAX_SPEED_RANGE_MPS + 1.0,
                     },
                 ]
-            )
+            ),
         )
         self.assertFalse(wmap.environment_eligible)
 
-        wmap._assess_environment(
+        self._assess_sustained(
+            wmap,
             make_wave_weather(
                 wave_wind_history=[
                     {"age_seconds": 0.0, "wind_direction_degrees": 200.0, "wind_speed_mps": 15.0},
@@ -156,9 +189,175 @@ class TestWaveMap(unittest.TestCase):
                         "wind_speed_mps": 15.0,
                     },
                 ]
-            )
+            ),
         )
         self.assertFalse(wmap.environment_eligible)
+
+    def test_gate_close_confirms_by_reason_not_message_values(self):
+        # The precipitation value in the message changes every sample;
+        # keying confirmation on the full text would reset the timer
+        # forever and the gate would never close.
+        wmap = WaveMap()
+        wmap._assess_environment(make_wave_weather())
+        self.assertTrue(wmap.environment_eligible)
+
+        for rate in (0.06, 0.07, 0.08, 0.09, 0.10, 0.11):
+            wmap._assess_environment(
+                make_wave_weather(precipitation_rate_alt=rate),
+                elapsed_seconds=1.0,
+            )
+
+        self.assertFalse(wmap.environment_eligible)
+        self.assertIn("precipitation", wmap.environment_message)
+
+    def test_collecting_history_is_held_through_the_refill(self):
+        # A restarted wind window (weather step, new ridge reference)
+        # must not flash the gate closed for the whole refill.
+        wmap = WaveMap()
+        wmap._assess_environment(make_wave_weather())
+        self.assertTrue(wmap.environment_eligible)
+
+        for _ in range(10):
+            wmap._assess_environment(
+                make_wave_weather(wave_wind_history=[]),
+                elapsed_seconds=1.0,
+            )
+
+        self.assertTrue(wmap.environment_eligible)
+
+    def test_single_wind_outlier_does_not_close_the_gate(self):
+        wmap = WaveMap()
+        speeds = [15.0] * 30
+        directions = [270.0] * 30
+        speeds[15] = 15.0 + WAVE_WIND_MAX_SPEED_RANGE_MPS + 2.0
+        directions[15] = 270.0 + WAVE_WIND_MAX_DIRECTION_SPREAD_DEGREES + 10.0
+
+        wmap._assess_environment(
+            make_wave_weather(
+                wave_wind_history=wind_history(speeds, directions)
+            )
+        )
+
+        self.assertTrue(wmap.environment_eligible)
+
+    def test_sustained_speed_spread_still_closes_the_gate(self):
+        wmap = WaveMap()
+        speeds = [
+            10.0 + 8.0 * (index / 29.0) for index in range(30)
+        ]
+
+        wmap._assess_environment(
+            make_wave_weather(
+                wave_wind_history=wind_history(
+                    speeds,
+                    [270.0] * 30,
+                )
+            )
+        )
+
+        self.assertFalse(wmap.environment_eligible)
+        self.assertIn("wind speed spread", wmap.environment_message)
+
+    def test_sustained_direction_spread_still_closes_the_gate(self):
+        wmap = WaveMap()
+        directions = [
+            200.0 + 40.0 * (index / 29.0) for index in range(30)
+        ]
+
+        wmap._assess_environment(
+            make_wave_weather(
+                wave_wind_history=wind_history(
+                    [15.0] * 30,
+                    directions,
+                )
+            )
+        )
+
+        self.assertFalse(wmap.environment_eligible)
+        self.assertIn("wind direction spread", wmap.environment_message)
+
+    def test_wave_reference_follows_the_detected_ridge(self):
+        wmap = WaveMap()
+        weather = make_wave_weather()
+
+        self._run_wave_flight(wmap, RidgeTerrain(), weather)
+
+        reference = weather.wave_reference
+        self.assertIsNotNone(reference)
+        source = next(
+            source
+            for source in wmap.regional_sources
+            if source["source_id"] == reference["source_id"]
+        )
+        self.assertEqual(
+            reference["latitude"],
+            source["target_latitude"],
+        )
+        self.assertEqual(
+            reference["longitude"],
+            source["target_longitude"],
+        )
+        self.assertAlmostEqual(
+            reference["altitude_msl_m"],
+            source["crest_elevation_msl_m"]
+            + RIDGE_TOP_PROXY_AGL_M,
+        )
+
+    def test_wave_reference_wind_wins_over_the_ridge_proxy(self):
+        wmap = WaveMap()
+        weather = make_wave_weather(
+            vertical_wind_samples=[
+                {
+                    "label": "Ridge proxy",
+                    "altitude_msl_m": 1500.0,
+                    "wind_direction_degrees": 250.0,
+                    "wind_speed_mps": 8.0,
+                },
+                {
+                    "label": "Wave reference",
+                    "altitude_msl_m": 3000.0,
+                    "wind_direction_degrees": 280.0,
+                    "wind_speed_mps": 18.0,
+                    "reference_source_id": 1,
+                },
+            ]
+        )
+
+        wmap._set_wind(weather)
+
+        self.assertEqual(wmap.wind_sample_label, "Wave reference")
+        self.assertAlmostEqual(wmap.wind_speed_mps, 18.0)
+        self.assertAlmostEqual(wmap.wind_to_bearing_degrees, 100.0)
+
+    def test_missing_reference_sample_holds_last_reference_wind(self):
+        wmap = WaveMap()
+        wmap.wave_reference = {
+            "source_id": 1,
+            "latitude": 47.0,
+            "longitude": 11.0,
+            "altitude_msl_m": 3000.0,
+        }
+        wmap._set_wind(
+            make_wave_weather(
+                vertical_wind_samples=[
+                    {
+                        "label": "Wave reference",
+                        "altitude_msl_m": 3000.0,
+                        "wind_direction_degrees": 280.0,
+                        "wind_speed_mps": 18.0,
+                    }
+                ]
+            )
+        )
+        self.assertAlmostEqual(wmap.wind_speed_mps, 18.0)
+
+        # The reference query misses a round; the ridge proxy disagrees.
+        # Switching to it for one round would jump the wave geometry.
+        wmap._set_wind(make_wave_weather())
+
+        self.assertAlmostEqual(wmap.wind_speed_mps, 18.0)
+        self.assertAlmostEqual(wmap.wind_to_bearing_degrees, 100.0)
+        self.assertIn("held", wmap.wind_sample_label)
 
     def _run_wave_flight(self, wmap, terrain, weather):
         # Complete the initial regional scan, then fly north along the ridge
@@ -203,7 +402,112 @@ class TestWaveMap(unittest.TestCase):
         self.assertGreater(wmap.blocked_source_count, 0)
 
 
-    def _candidate(self, east_m=0.0, north_m=0.0, crest_m=1500.0):
+    def test_crest_shape_follows_bent_crest_and_drop_widths(self):
+        wmap = WaveMap()
+        # East-west axis: along is east, cross is minus north.
+        norths = [0.0, 0.0, -600.0, -600.0, -600.0, -600.0, 0.0, 0.0, 0.0]
+        drops = [20.0, 200.0, 200.0, 200.0, 300.0, 200.0, 200.0, 200.0, 20.0]
+        crest = [
+            (drop, 0.0, index * 2 - 4, 0, 1500.0)
+            for index, drop in enumerate(drops)
+        ]
+        points = [
+            (float(500 * (index - 4)), north)
+            for index, north in enumerate(norths)
+        ]
+
+        shape = wmap._crest_shape(crest, points, 0.0, 0.0, 1.0, 0.0)
+
+        self.assertIsNotNone(shape)
+        alongs = [station[0] for station in shape]
+        self.assertEqual(alongs, sorted(alongs))
+        self.assertAlmostEqual(alongs[0], -2000.0)
+        self.assertAlmostEqual(alongs[-1], 2000.0)
+        # The plateau of the bend survives smoothing at the centre.
+        self.assertAlmostEqual(shape[4][1], 600.0)
+        self.assertAlmostEqual(shape[0][1], 0.0)
+        # Strongest drop is full width, weaker ends are narrower.
+        self.assertAlmostEqual(shape[4][2], 1.0)
+        self.assertLess(shape[0][2], shape[4][2])
+        self.assertGreaterEqual(shape[0][2], 0.65)
+
+    def test_crest_shape_thins_long_crests_to_max_stations(self):
+        wmap = WaveMap()
+        crest = [(100.0, 0.0, index, 0, 1500.0) for index in range(41)]
+        points = [(float(500 * (index - 20)), 0.0) for index in range(41)]
+
+        shape = wmap._crest_shape(crest, points, 0.0, 0.0, 1.0, 0.0)
+
+        self.assertEqual(len(shape), WAVE_SHAPE_MAX_STATIONS)
+        self.assertAlmostEqual(shape[0][0], -10000.0)
+        self.assertAlmostEqual(shape[-1][0], 10000.0)
+
+    def test_band_shape_extends_tapers_and_clips_to_zone_ends(self):
+        wmap = WaveMap()
+        crest_shape = ((-1000.0, 100.0, 0.8), (0.0, 300.0, 1.0), (1000.0, 100.0, 0.8))
+
+        shape = wmap._band_shape(crest_shape, 3000.0)
+
+        self.assertEqual(shape[0][0], -3000.0)
+        self.assertEqual(shape[-1][0], 3000.0)
+        # Missing ends extend flat from the crest ends...
+        self.assertEqual(shape[0][1], 100.0)
+        self.assertEqual(shape[-1][1], 100.0)
+        # ...and taper to the end width fraction there.
+        self.assertAlmostEqual(shape[0][2], 0.8 * 0.25)
+        self.assertAlmostEqual(shape[-1][2], 0.8 * 0.25)
+        middle = [station for station in shape if station[0] == 0.0][0]
+        self.assertEqual(middle[1], 300.0)
+        self.assertAlmostEqual(middle[2], 1.0)
+
+        clipped = wmap._band_shape(
+            ((-5000.0, 0.0, 1.0), (5000.0, 0.0, 1.0)), 3000.0
+        )
+        self.assertEqual(clipped[0][0], -3000.0)
+        self.assertEqual(clipped[-1][0], 3000.0)
+        self.assertAlmostEqual(clipped[0][2], 0.25)
+
+        self.assertIsNone(wmap._band_shape(None, 3000.0))
+        self.assertIsNone(wmap._band_shape(((0.0, 0.0, 1.0),), 3000.0))
+
+    def test_build_geometry_carries_crest_shape_to_bands_and_rotors(self):
+        wmap = self._map_with_wind()
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        crest_shape = (
+            (-3000.0, 0.0, 1.0),
+            (-1500.0, 600.0, 0.8),
+            (0.0, 900.0, 1.0),
+            (1500.0, 600.0, 0.8),
+            (3000.0, 0.0, 1.0),
+        )
+        source = wmap._new_source(
+            self._candidate(crest_shape=crest_shape)
+        )
+        source["state"] = "active"
+        source["render_strength"] = 1.0
+        wmap.regional_sources = [source]
+        wmap.blocking_cells = []
+        wmap.blocking_sorted = True
+
+        wmap._build_geometry(2.0)
+
+        self.assertTrue(wmap.wave_bands)
+        shape = wmap.wave_bands[0]["shape"]
+        self.assertIsNotNone(shape)
+        by_along = {station[0]: station for station in shape}
+        self.assertAlmostEqual(by_along[0.0][1], 900.0)
+        self.assertAlmostEqual(by_along[-3000.0][2], 0.25)
+        self.assertLess(by_along[-3000.0][2], by_along[0.0][2])
+        for band in wmap.wave_bands:
+            self.assertEqual(band["shape"], shape)
+
+        self.assertTrue(wmap.rotor_zones)
+        self.assertEqual(wmap.rotor_zones[0]["shape"], shape)
+
+    def _candidate(
+        self, east_m=0.0, north_m=0.0, crest_m=1500.0, crest_shape=None
+    ):
         return {
             "latitude": 47.0,
             "longitude": 11.0,
@@ -214,6 +518,7 @@ class TestWaveMap(unittest.TestCase):
             "mean_drop_m": 200.0,
             "crest_elevation_msl_m": crest_m,
             "half_length_m": 3000.0,
+            "crest_shape": crest_shape,
             "score": 1000.0,
             "terrain_strength": 0.5,
         }
@@ -223,6 +528,335 @@ class TestWaveMap(unittest.TestCase):
         wmap.reference_latitude = 47.0
         wmap.reference_longitude = 11.0
         return wmap
+
+    def _blocked_map(self):
+        wmap = self._map_with_wind()
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        source = wmap._new_source(self._candidate())
+        source["state"] = "active"
+        source["render_strength"] = 1.0
+        wmap.regional_sources = [source]
+        # One high cell squarely in the first lift band's footprint.
+        wmap.blocking_cells = [(3000.0, wmap._band_spacing(), 0.0)]
+        wmap.blocking_sorted = True
+        return wmap, source
+
+    def test_first_band_blocking_must_persist_before_dropping_wave(self):
+        wmap, _source = self._blocked_map()
+
+        wmap._build_geometry(2.0)
+        self.assertTrue(wmap.wave_bands)
+        wmap._build_geometry(2.0)
+        self.assertTrue(wmap.wave_bands)
+
+        wmap._build_geometry(2.0)
+        self.assertEqual(wmap.wave_bands, [])
+        self.assertGreater(wmap.blocked_source_count, 0)
+
+    def test_transient_blocking_never_drops_wave(self):
+        wmap, source = self._blocked_map()
+
+        wmap._build_geometry(2.0)
+        wmap.blocking_cells = []
+        wmap._build_geometry(2.0)
+
+        self.assertTrue(wmap.wave_bands)
+        self.assertEqual(source["blocked_seconds"], 0.0)
+
+    def test_blocker_between_crest_and_first_band_blocks_wave(self):
+        # Outside the first band's footprint (which starts 0.56 spacings
+        # downwind), so a footprint-only check let the train sail over it.
+        wmap, source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = [(3000.0, 0.3 * spacing, 0.0)]
+
+        for _ in range(4):
+            wmap._build_geometry(2.0)
+
+        self.assertEqual(wmap.wave_bands, [])
+        self.assertEqual(wmap.rotor_zones, [])
+        self.assertGreater(wmap.blocked_source_count, 0)
+        self.assertAlmostEqual(
+            source["blocked_downwind_m"], 0.3 * spacing, places=3
+        )
+
+    def test_blocker_in_gap_between_bands_truncates_train(self):
+        wmap, source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = [(3000.0, 1.5 * spacing, 0.0)]
+
+        wmap._build_geometry(2.0)
+
+        self.assertEqual(len(wmap.wave_bands), 1)
+        self.assertAlmostEqual(
+            wmap.wave_bands[0]["center_east_m"], spacing, places=3
+        )
+        self.assertEqual(wmap.rotor_zones, [])
+        self.assertAlmostEqual(
+            source["blocked_downwind_m"], 1.5 * spacing, places=3
+        )
+
+    def test_downwind_crest_breaks_upwind_train(self):
+        # A second ridge of similar height is below the raw
+        # crest+150 m blocking threshold, but as a detected crest it
+        # must still end the upwind train (and force its own lee wave).
+        wmap = self._map_with_wind()
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        upwind = wmap._new_source(self._candidate(crest_m=2000.0))
+        downwind = wmap._new_source(
+            self._candidate(east_m=8000.0, crest_m=1900.0)
+        )
+        for source in (upwind, downwind):
+            source["state"] = "active"
+            source["render_strength"] = 1.0
+        wmap.regional_sources = [upwind, downwind]
+        wmap.blocking_cells = []
+        wmap.blocking_sorted = True
+
+        wmap._build_geometry(2.0)
+
+        centers = [band["center_east_m"] for band in wmap.wave_bands]
+        spacing = wmap._band_spacing()
+        self.assertIn(spacing, centers)
+        self.assertNotIn(2.0 * spacing, centers)
+        self.assertAlmostEqual(
+            upwind["blocked_downwind_m"], 8000.0, places=3
+        )
+        self.assertEqual(downwind["blocked_downwind_m"], float("inf"))
+
+    def _two_ridge_map(
+        self,
+        separation_spacings,
+        up_strength=1.0,
+        down_strength=0.2,
+    ):
+        # Two parallel active crests, the second
+        # ``separation_spacings`` band spacings downwind of the first,
+        # with no raw blocking terrain.
+        wmap = self._map_with_wind()
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        spacing = wmap._band_spacing()
+        upwind = wmap._new_source(self._candidate(crest_m=2000.0))
+        downwind = wmap._new_source(
+            self._candidate(
+                east_m=separation_spacings * spacing, crest_m=1900.0
+            )
+        )
+        upwind["state"] = downwind["state"] = "active"
+        upwind["render_strength"] = up_strength
+        downwind["render_strength"] = down_strength
+        wmap.regional_sources = [upwind, downwind]
+        wmap.blocking_cells = []
+        wmap.blocking_sorted = True
+        return wmap, upwind, downwind, spacing
+
+    def _band_at(self, wmap, zones, kind, center_east_m):
+        return next(
+            (
+                zone
+                for zone in zones
+                if zone["kind"] == kind
+                and abs(zone["center_east_m"] - center_east_m) < 0.01
+            ),
+            None,
+        )
+
+    def test_crest_a_wavelength_downwind_reforces_upwind_train(self):
+        # The downstream crest still breaks the upwind train (no band
+        # at the crest itself), but being exactly one wavelength
+        # (two band spacings) downwind it is re-forced by the incoming
+        # wave: its bands gain the upwind train's decayed contribution
+        # on top of its own weak forcing.
+        wmap, upwind, downwind, spacing = self._two_ridge_map(2.0)
+
+        wmap._build_geometry(2.0)
+
+        self.assertAlmostEqual(
+            upwind["blocked_downwind_m"], 2.0 * spacing, places=3
+        )
+        self.assertEqual(downwind["blocked_downwind_m"], float("inf"))
+        self.assertIsNotNone(
+            self._band_at(wmap, wmap.wave_bands, "Lift", spacing)
+        )
+        # The upwind Sink that would sit on the downstream crest.
+        self.assertIsNone(
+            self._band_at(wmap, wmap.wave_bands, "Sink", 2.0 * spacing)
+        )
+
+        # Downwind forcing 0.2 plus the upwind train decayed by one
+        # wavelength: 0.2 + 1.0 * 0.72 = 0.92, for both bands of the
+        # first wavelength...
+        for kind, center in (("Lift", 3.0), ("Sink", 4.0)):
+            band = self._band_at(
+                wmap, wmap.wave_bands, kind, center * spacing
+            )
+            self.assertIsNotNone(band)
+            self.assertAlmostEqual(band["strength"], 0.92, places=6)
+
+        # ...decaying for the second wavelength, exactly as the
+        # upwind train itself would have at those positions.
+        for kind, center in (("Lift", 5.0), ("Sink", 6.0)):
+            band = self._band_at(
+                wmap, wmap.wave_bands, kind, center * spacing
+            )
+            self.assertIsNotNone(band)
+            self.assertAlmostEqual(
+                band["strength"], 0.2 * 0.72 + 0.72**2, places=6
+            )
+
+        # Past the upwind train's sixth band there is nothing left to
+        # hand over: only the downstream forcing, decayed twice.
+        band = self._band_at(wmap, wmap.wave_bands, "Lift", 7.0 * spacing)
+        self.assertIsNotNone(band)
+        self.assertAlmostEqual(band["strength"], 0.2 * 0.72**2, places=6)
+
+        # Rotors under the re-forced crests are reinforced too.
+        rotor = self._band_at(
+            wmap, wmap.rotor_zones, "Rotor", 3.5 * spacing
+        )
+        self.assertIsNotNone(rotor)
+        self.assertAlmostEqual(rotor["strength"], 0.92, places=6)
+
+        # Re-forcing never exceeds the single-ridge strength envelope.
+        downwind["render_strength"] = 0.5
+        wmap._build_geometry(2.0)
+        band = self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        self.assertIsNotNone(band)
+        self.assertAlmostEqual(band["strength"], 1.0, places=6)
+
+    def test_near_wavelength_crest_reforces_with_phase_weighting(self):
+        # A quarter spacing (an eighth of a wavelength, 45 degrees)
+        # past one wavelength: still in phase overall, but the
+        # handover is weighted by cos(45 deg), not the full strength.
+        wmap, upwind, _downwind, spacing = self._two_ridge_map(2.25)
+
+        wmap._build_geometry(2.0)
+
+        self.assertAlmostEqual(
+            upwind["blocked_downwind_m"], 2.25 * spacing, places=3
+        )
+        self.assertIsNone(
+            self._band_at(wmap, wmap.wave_bands, "Sink", 2.0 * spacing)
+        )
+        band = self._band_at(
+            wmap, wmap.wave_bands, "Lift", 3.25 * spacing
+        )
+        self.assertIsNotNone(band)
+        self.assertAlmostEqual(
+            band["strength"],
+            0.2 + 0.72 * math.cos(math.pi * 0.25),
+            places=6,
+        )
+
+    def test_out_of_phase_crest_keeps_plain_handover(self):
+        # Three spacings is one and a half wavelengths: the incoming
+        # wave arrives crest-on-trough at the downstream ridge, so it
+        # hands over nothing -- the downstream crest forces its own
+        # wave at its own strength only, as before.
+        wmap, upwind, downwind, spacing = self._two_ridge_map(3.0)
+
+        wmap._build_geometry(2.0)
+
+        self.assertAlmostEqual(
+            upwind["blocked_downwind_m"], 3.0 * spacing, places=3
+        )
+        self.assertEqual(downwind["blocked_downwind_m"], float("inf"))
+        self.assertIsNotNone(
+            self._band_at(wmap, wmap.wave_bands, "Sink", 2.0 * spacing)
+        )
+        self.assertIsNone(
+            self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        )
+        band = self._band_at(wmap, wmap.wave_bands, "Lift", 4.0 * spacing)
+        self.assertIsNotNone(band)
+        self.assertAlmostEqual(band["strength"], 0.2, places=6)
+
+    def test_train_cut_off_before_crest_does_not_reforce_it(self):
+        # Raw high terrain half a spacing downwind breaks the upwind
+        # train long before it reaches the (in-phase) downstream
+        # crest, so there is no incoming wave to hand over.
+        wmap, upwind, _downwind, spacing = self._two_ridge_map(2.0)
+        wmap.blocking_cells = [(3000.0, 0.5 * spacing, 0.0)]
+
+        for _ in range(4):
+            wmap._build_geometry(2.0)
+
+        self.assertAlmostEqual(
+            upwind["blocked_downwind_m"], 0.5 * spacing, places=3
+        )
+        band = self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        self.assertIsNotNone(band)
+        self.assertAlmostEqual(band["strength"], 0.2, places=6)
+
+    def _probe_map(self, terrain_class):
+        wmap = self._map_with_wind()
+        cell = {
+            "latitude": 47.0,
+            "longitude": 11.0,
+            "east_m": 0.0,
+            "north_m": 0.0,
+            "sample": None,
+            "attempted": False,
+            "attempts": 0,
+        }
+        wmap.regional_cells = {(0, 0): cell}
+        wmap.regional_keys = [(0, 0)]
+        wmap.regional_next = 0
+        wmap.regional_scan_complete = False
+        view = {
+            "east_m": 0.0,
+            "north_m": 0.0,
+            "attempted": False,
+            "valid": False,
+        }
+        wmap.scan_visual_by_key = {(0, 0): view}
+        wmap.scan_visual_cells = [view]
+        return wmap, cell, terrain_class()
+
+    def test_missed_probe_is_retried_not_written_off(self):
+        class FlakyTerrain:
+            available = True
+
+            def __init__(self):
+                self.calls = 0
+
+            def sample_location(self, latitude, longitude, altitude):
+                self.calls += 1
+                if self.calls < 2:
+                    return None
+
+                return {"elevation_msl_m": 1000.0, "is_wet": False}
+
+        wmap, cell, terrain = self._probe_map(FlakyTerrain)
+
+        completed = False
+        for _ in range(3):
+            completed = wmap._probe_pending_cells(terrain, 1000.0)
+            if completed:
+                break
+
+        self.assertTrue(completed)
+        self.assertTrue(cell["attempted"])
+        self.assertIsNotNone(cell["sample"])
+
+    def test_permanently_missing_probe_settles_after_retry_budget(self):
+        class MissingTerrain:
+            available = True
+
+            def sample_location(self, latitude, longitude, altitude):
+                return None
+
+        wmap, cell, terrain = self._probe_map(MissingTerrain)
+
+        for _ in range(5):
+            wmap._probe_pending_cells(terrain, 1000.0)
+
+        self.assertTrue(cell["attempted"])
+        self.assertEqual(cell["attempts"], WAVE_REGIONAL_PROBE_MAX_ATTEMPTS)
+        self.assertTrue(wmap.regional_scan_complete)
 
     def test_candidate_on_fading_source_revives_it(self):
         wmap = self._map_with_wind()
@@ -240,6 +874,24 @@ class TestWaveMap(unittest.TestCase):
         self.assertFalse(source["removing"])
         self.assertEqual(source["render_strength"], 0.8)
         self.assertEqual(source["crest_elevation_msl_m"], 1800.0)
+
+    def test_confirming_candidate_updates_source_crest_shape(self):
+        wmap = self._map_with_wind()
+        source = wmap._new_source(self._candidate())
+        wmap.regional_sources = [source]
+        crest_shape = ((-1500.0, 0.0, 1.0), (0.0, 500.0, 1.0), (1500.0, 0.0, 1.0))
+
+        wmap._update_sources(
+            [self._candidate(crest_shape=crest_shape)], 1.0
+        )
+
+        self.assertIs(wmap.regional_sources[0], source)
+        self.assertEqual(source["crest_shape"], crest_shape)
+
+        # A candidate without a shape does not wipe the known one.
+        wmap._update_sources([self._candidate()], 1.0)
+
+        self.assertEqual(source["crest_shape"], crest_shape)
 
     def test_distance_expired_source_is_not_revived(self):
         wmap = self._map_with_wind()

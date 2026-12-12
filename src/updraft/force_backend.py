@@ -11,7 +11,7 @@ from .constants import (
     WAVE_ROTOR_GUST_PEAK_MPS,
     WAVE_ROTOR_TOP_AGL_M,
 )
-from .lift_map import zone_containment_factor
+from .lift_map import rotor_across, zone_containment_factor
 from .thermal_map import core_lift_factor, thermal_intensity
 
 
@@ -607,14 +607,7 @@ class ForceBackend:
             if factor <= 0.0:
                 continue
 
-            downwind_m = (
-                -zone["center_relative_east_m"] * zone["wind_east"]
-                - zone["center_relative_north_m"] * zone["wind_north"]
-            )
-            across = max(
-                -1.0,
-                min(1.0, downwind_m / max(1.0, zone["half_width_m"])),
-            )
+            across = rotor_across(zone)
             candidate = {
                 "profile": math.sin(0.5 * math.pi * across) * factor,
                 "factor": factor,
