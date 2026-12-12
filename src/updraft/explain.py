@@ -3,16 +3,34 @@
 Each function returns a list of (level, text) pairs for the control panel.
 Level is "ok", "warn" or "bad"; "info" is a neutral note. Pure logic, no
 imgui, so it can be tested without the simulator.
+
+The explanations describe what the control panel actually draws. In the
+normal map that is the net lift/sink heat field, so a thermal is only
+mentioned when it is strong enough to colour a map cell. Developer mode
+draws thermal candidates and wave geometry instead, so it can explain a
+candidate that is drawn but currently lifts nothing.
 """
 
+import math
+
 from .constants import (
+    WAVE_BAND_SPACING_MIN_M,
     WAVE_MIN_CROSSWIND_ANGLE_DEGREES,
     WAVE_MIN_CROSSWIND_MPS,
+    WAVE_ROTOR_FULL_AGL_M,
+    WAVE_ROTOR_TOP_AGL_M,
 )
+from .lift_map import edge_fade_start_m, zone_containment_factor
+from .thermal_map import core_lift_factor, thermal_intensity
 
 LOW_ENVIRONMENT_FACTOR = 0.6
 LOW_ALTITUDE_FACTOR = 0.5
-LOW_VERTICAL_FACTOR = 0.5
+NEAR_TOP_FRACTION = 0.85
+# The heat map skips cells weaker than this share of the thermal strength
+# setting. Explanations use the same cutoff so they never describe a thermal
+# the map does not draw.
+VISIBLE_LIFT_FRACTION = 0.04
+WAVE_BETWEEN_ZONE_FRACTION = 0.12
 
 THERMAL_REJECTIONS = (
     ("weather unavailable", "Weather data is not available yet."),
@@ -48,8 +66,9 @@ def explain_thermals(
     if not settings.thermals_enabled:
         return [("bad", "Thermal lift is switched off in settings.")]
 
+    dev_mode = bool(getattr(settings, "dev_mode", False))
     lines = []
-    candidates = thermal_map.candidates
+    candidates = list(getattr(thermal_map, "candidates", ()) or ())
 
     if getattr(aircraft_state, "paused", False) or getattr(
         aircraft_state, "replay", False
@@ -78,13 +97,20 @@ def explain_thermals(
         weather_state,
         settings,
     )
-    thermal_lines, inside = _nearest_thermal(candidates)
+    thermal_lines, inside, thermal_visible = _nearest_thermal(
+        candidates,
+        settings,
+        dev_mode,
+    )
 
     if cloud is not None:
         works, reason = cloud
 
         if works:
-            lines.append(("ok", "Working cloud overhead: thermal below it."))
+            # A working cloud is only worth mentioning when a thermal is
+            # actually drawn below it; otherwise it contradicts the empty map.
+            if thermal_visible:
+                lines.append(("ok", "Working cloud overhead: thermal below it."))
         elif not inside:
             # Inside a thermal the cloud is irrelevant: a terrain thermal
             # lifts under a cloud that makes none of its own.
@@ -104,128 +130,639 @@ def _thermal_rejection(status):
     return "Conditions do not allow thermals right now."
 
 
-def _nearest_thermal(candidates):
+def _thermal_base(candidate):
+    """Share of the thermal strength setting at the core centre."""
+    height = candidate.get("thermal_height_agl_m")
+    maximum = candidate.get("max_height_agl_m")
+
+    if height is None or not maximum:
+        # Test fixtures and a candidate sampled before its first update may
+        # not carry altitude data. Treat those as a full-strength core rather
+        # than pretending the thermal is invisible.
+        return max(
+            0.0,
+            float(candidate.get("lifecycle_factor", 1.0))
+            * float(candidate.get("in_cloud_lift_factor", 1.0))
+            * float(candidate.get("environment_factor", 1.0))
+            * float(candidate.get("placement_quality", 1.0)),
+        )
+
+    return thermal_intensity(candidate)
+
+
+def _thermal_top_fraction(candidate):
+    height = candidate.get("thermal_height_agl_m")
+    maximum = candidate.get("max_height_agl_m")
+
+    if height is None or not maximum:
+        return None
+
+    return height / maximum
+
+
+def _sink_ring_factor(distance_m, inner_m, outer_m):
+    if not inner_m < distance_m < outer_m:
+        return 0.0
+
+    return math.sin(
+        math.pi * (distance_m - inner_m) / (outer_m - inner_m)
+    )
+
+
+def _thermal_state(candidate, settings):
+    distance_m = candidate.get("distance_m", 0.0)
+    core_m = candidate.get("core_radius_m", 0.0)
+    inner_m = candidate.get("sink_ring_inner_radius_m", 0.0)
+    outer_m = candidate.get("sink_ring_outer_radius_m", 0.0)
+    base = _thermal_base(candidate)
+    bell = candidate.get("bell_lift_factor")
+
+    if bell is None:
+        bell = core_lift_factor(
+            distance_m,
+            core_m,
+            edge_fade_start_m(candidate, settings),
+        )
+
+    ring = candidate.get("sink_ring_factor")
+
+    if ring is None:
+        ring = _sink_ring_factor(distance_m, inner_m, outer_m)
+
+    sink_fraction = (
+        candidate.get("sink_strength_fraction")
+        or settings.force_sink_strength_fraction
+    )
+    strength_setting = max(0.0, settings.thermal_strength_mps)
+
+    return {
+        "candidate": candidate,
+        "distance_m": distance_m,
+        "base": base,
+        "lift_strength": strength_setting * base * bell,
+        "sink_strength": (
+            -strength_setting * sink_fraction * base * ring
+        ),
+        "in_core": distance_m < core_m,
+        "in_ring": inner_m < distance_m < outer_m,
+        "map_visible": (
+            strength_setting > 0.0
+            and base >= VISIBLE_LIFT_FRACTION
+        ),
+        "top_fraction": _thermal_top_fraction(candidate),
+    }
+
+
+def _nearest_thermal(candidates, settings, dev_mode):
     if not candidates:
-        return [("info", "No thermal found near you yet.")], False
+        return [("info", "No thermal found near you yet.")], False, False
 
-    nearest = min(candidates, key=lambda item: item.get("distance_m", 0.0))
-    distance_m = nearest.get("distance_m", 0.0)
-    core_m = nearest.get("core_radius_m", 0.0)
-    ring_m = nearest.get("sink_ring_outer_radius_m", 0.0)
+    states = [_thermal_state(candidate, settings) for candidate in candidates]
+    threshold = VISIBLE_LIFT_FRACTION * max(
+        0.0,
+        settings.thermal_strength_mps,
+    )
+    visible_lift = [
+        state
+        for state in states
+        if state["in_core"] and state["lift_strength"] >= threshold
+    ]
+    visible_sink = [
+        state
+        for state in states
+        if state["in_ring"] and -state["sink_strength"] >= threshold
+    ]
+    map_visible = any(state["map_visible"] for state in states)
 
-    if distance_m > max(core_m, ring_m):
+    if dev_mode:
+        # Developer mode draws every candidate circle, including one whose
+        # lift has faded to nothing, so explain the candidate under the glider.
+        local = [
+            state
+            for state in states
+            if state["in_core"] or state["in_ring"]
+        ]
+        chosen = min(
+            local or states,
+            key=lambda state: state["distance_m"],
+        )
         return (
-            [("info", f"Nearest thermal is {distance_m:.0f} m away.")],
+            _thermal_lines(chosen, settings, dev_mode),
+            chosen["in_core"],
+            bool(states),
+        )
+
+    if visible_lift:
+        chosen = max(visible_lift, key=lambda state: state["lift_strength"])
+        return _thermal_lines(chosen, settings, dev_mode), True, True
+
+    if visible_sink:
+        chosen = max(visible_sink, key=lambda state: -state["sink_strength"])
+        return _thermal_lines(chosen, settings, dev_mode), False, True
+
+    local_core = [state for state in states if state["in_core"]]
+
+    if local_core:
+        chosen = min(local_core, key=lambda state: state["distance_m"])
+        return (
+            _thermal_lines(chosen, settings, dev_mode),
+            True,
+            map_visible,
+        )
+
+    if map_visible:
+        visible = [state for state in states if state["map_visible"]]
+        chosen = min(visible, key=lambda state: state["distance_m"])
+        return (
+            _thermal_lines(chosen, settings, dev_mode),
             False,
+            True,
         )
 
+    return [("info", "No thermal lift is shown nearby.")], False, False
+
+
+def _thermal_lines(state, settings, dev_mode):
+    candidate = state["candidate"]
+    threshold = VISIBLE_LIFT_FRACTION * max(
+        0.0,
+        settings.thermal_strength_mps,
+    )
+    phase = candidate.get("lifecycle_phase")
+    percent = candidate.get("lifecycle_factor", 0.0) * 100.0
+    top = state["top_fraction"]
+    weak_environment = (
+        candidate.get("environment_factor", 1.0) < LOW_ENVIRONMENT_FACTOR
+    )
+    lift = state["lift_strength"]
+    sink = state["sink_strength"]
     lines = []
-    phase = nearest.get("lifecycle_phase")
-    percent = nearest.get("lifecycle_factor", 0.0) * 100.0
 
-    if distance_m > core_m:
-        lines.append(("warn", "You are in the sinking air around a thermal."))
-    elif phase == "Dormant":
-        lines.append(("bad", "This thermal is resting: no lift right now."))
-    elif phase == "Decaying":
-        lines.append(
-            ("warn", f"This thermal is dying out ({percent:.0f}% left).")
-        )
-    elif phase == "Growing":
-        lines.append(
-            ("warn", f"This thermal is still building ({percent:.0f}%).")
-        )
+    if state["in_core"]:
+        if lift >= threshold:
+            if phase == "Decaying":
+                lines.append(
+                    (
+                        "warn",
+                        f"This thermal is dying out ({percent:.0f}% left); "
+                        f"{lift:.1f} m/s of lift here.",
+                    )
+                )
+            elif phase == "Growing":
+                lines.append(
+                    (
+                        "warn",
+                        f"This thermal is still building ({percent:.0f}%); "
+                        f"{lift:.1f} m/s of lift here.",
+                    )
+                )
+            else:
+                lines.append(("ok", f"In thermal lift ({lift:.1f} m/s)."))
+        elif phase == "Dormant":
+            lines.append(("bad", "This thermal is resting: no lift right now."))
+        elif top is not None and top > NEAR_TOP_FRACTION:
+            lines.append(
+                (
+                    "warn",
+                    "Near the top of the thermal: its lift has faded out "
+                    "here.",
+                )
+            )
+        elif phase == "Decaying":
+            lines.append(
+                (
+                    "warn",
+                    f"This thermal has almost died out ({percent:.0f}% "
+                    "left).",
+                )
+            )
+        elif phase == "Growing":
+            lines.append(
+                ("warn", "This thermal is still too weak to show lift here.")
+            )
+        elif weak_environment:
+            lines.append(
+                (
+                    "warn",
+                    "Weak sun or cool ground: thermal lift is too weak to "
+                    "show here.",
+                )
+            )
+        elif dev_mode:
+            lines.append(
+                (
+                    "info",
+                    "Thermal lift here is below the map's display threshold.",
+                )
+            )
+        else:
+            lines.append(
+                (
+                    "info",
+                    "You are at the fading edge of a thermal: no lift shown "
+                    "here.",
+                )
+            )
+    elif state["in_ring"]:
+        if -sink >= threshold:
+            lines.append(
+                (
+                    "warn",
+                    f"In the sinking air around a thermal ({-sink:.1f} m/s "
+                    "down).",
+                )
+            )
+        elif dev_mode:
+            lines.append(
+                ("info", "The sink ring here is too weak to show on the map.")
+            )
+        else:
+            lines.append(
+                (
+                    "info",
+                    "No thermal lift or sink is shown at your position.",
+                )
+            )
     else:
-        lines.append(("ok", "You are in a thermal at full strength."))
+        lines.append(
+            ("info", f"Nearest thermal is {state['distance_m']:.0f} m away.")
+        )
+        return lines
 
-    height = nearest.get("thermal_height_agl_m")
-    maximum = nearest.get("max_height_agl_m")
+    if state["in_core"] and lift >= threshold:
+        if top is not None and top > NEAR_TOP_FRACTION:
+            lines.append(("warn", "Near the top of the thermal: lift fades."))
 
-    if (
-        distance_m <= core_m
-        and height is not None
-        and maximum
-        and height / maximum > 0.85
-    ):
-        lines.append(("warn", "Near the top of the thermal: lift fades."))
+        if weak_environment:
+            lines.append(
+                (
+                    "warn",
+                    "Weak sun or cool ground: thermal lift is reduced.",
+                )
+            )
 
-    if nearest.get("environment_factor", 1.0) < LOW_ENVIRONMENT_FACTOR:
-        lines.append(("warn", "Weak sun or cool ground: thermals are weak."))
-
-    return lines, distance_m <= core_m
+    return lines
 
 
-def explain_waves(settings, wave_map, force_backend=None):
+def explain_waves(
+    settings,
+    wave_map,
+    force_backend=None,
+    aircraft_state=None,
+):
     if not settings.master_enabled:
         return []
 
     if not settings.wave_force_enabled:
         return [("bad", "Wave lift is switched off in settings.")]
 
+    dev_mode = bool(getattr(settings, "dev_mode", False))
+    altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
+    bands = list(getattr(wave_map, "wave_bands", ()) or ())
+    rotors = list(getattr(wave_map, "rotor_zones", ()) or ())
+    kind = getattr(force_backend, "wave_active_zone_kind", "None")
+    strength = getattr(force_backend, "wave_active_strength_mps", 0.0)
+    rotor_active = getattr(force_backend, "rotor_active", False)
+    lines = []
+
+    if (bands or rotors) and altitude_factor <= 0.0:
+        return [
+            (
+                "warn",
+                "Your altitude is outside the wave's vertical extent: no "
+                "wave lift.",
+            )
+        ]
+
+    if kind == "Lift":
+        lines.append(("ok", f"In wave lift ({strength:+.1f} m/s)."))
+    elif kind == "Sink":
+        lines.append(("bad", f"In wave sink ({strength:+.1f} m/s)."))
+    elif kind == "Rotor" or rotor_active:
+        lines.append(_rotor_position(settings))
+    else:
+        zone = _wave_zone_at_glider(
+            wave_map,
+            settings,
+            aircraft_state,
+            dev_mode,
+        )
+
+        if zone is not None:
+            lines.append(
+                _wave_zone_position(zone, wave_map, settings)
+            )
+        elif bands or rotors:
+            lines.append(
+                _wave_outside_or_between(wave_map, settings, dev_mode)
+            )
+        else:
+            return _wave_without_geometry(settings, wave_map, dev_mode)
+
+    if altitude_factor < LOW_ALTITUDE_FACTOR:
+        lines.append(
+            ("warn", "Your altitude is not ideal: wave lift is weak.")
+        )
+
+    return lines
+
+
+def _rotor_position(settings):
+    if not settings.wave_rotor_enabled:
+        return (
+            "warn",
+            "Rotor is active, but rotor turbulence is switched off in "
+            "settings.",
+        )
+
+    return (
+        "warn",
+        "In rotor: expect turbulence; lift on the upwind side, sink on "
+        "the downwind side.",
+    )
+
+
+def _smoothstep(value):
+    value = max(0.0, min(1.0, value))
+    return value * value * (3.0 - (2.0 * value))
+
+
+def _rotor_height_factor(aircraft_state, settings):
+    if not settings.wave_rotor_enabled:
+        return 0.0
+
+    agl_m = getattr(aircraft_state, "agl_m", None)
+
+    if agl_m is None:
+        return 1.0
+
+    return 1.0 - _smoothstep(
+        (agl_m - WAVE_ROTOR_FULL_AGL_M)
+        / (WAVE_ROTOR_TOP_AGL_M - WAVE_ROTOR_FULL_AGL_M)
+    )
+
+
+def _wave_zone_at_glider(wave_map, settings, aircraft_state, dev_mode):
+    """The strongest drawn wave zone containing the glider, or None."""
+    altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
+    bands = list(getattr(wave_map, "wave_bands", ()) or ())
+    rotors = list(getattr(wave_map, "rotor_zones", ()) or ())
+    best = None
+
+    for band in bands:
+        factor = zone_containment_factor(band, 0.0, 0.0)
+
+        if factor <= 0.0:
+            continue
+
+        sign = 1.0 if band.get("kind") == "Lift" else -1.0
+        value = (
+            sign
+            * settings.wave_strength_mps
+            * band.get("strength", 0.0)
+            * factor
+            * altitude_factor
+        )
+
+        if abs(value) <= 0.0:
+            continue
+
+        if best is None or abs(value) > abs(best["strength"]):
+            best = {
+                "kind": band.get("kind", "Lift"),
+                "strength": value,
+            }
+
+    if not (settings.wave_rotor_enabled or dev_mode):
+        return best
+
+    height_factor = _rotor_height_factor(aircraft_state, settings)
+
+    if height_factor <= 0.0 and not dev_mode:
+        return best
+
+    for zone in rotors:
+        factor = zone_containment_factor(zone, 0.0, 0.0)
+
+        if factor <= 0.0:
+            continue
+
+        downwind_m = (
+            -zone.get("center_relative_east_m", 0.0)
+            * zone.get("wind_east", 0.0)
+            - zone.get("center_relative_north_m", 0.0)
+            * zone.get("wind_north", 0.0)
+        )
+        across = max(
+            -1.0,
+            min(1.0, downwind_m / max(1.0, zone.get("half_width_m", 1.0))),
+        )
+        profile = math.sin(0.5 * math.pi * across) * factor
+        value = (
+            -settings.wave_strength_mps
+            * settings.wave_rotor_strength_fraction
+            * profile
+            * zone.get("strength", 0.0)
+            * height_factor
+            * altitude_factor
+        )
+
+        if abs(value) <= 0.0 and not dev_mode:
+            continue
+
+        if best is None or abs(value) > abs(best["strength"]):
+            best = {
+                "kind": "Rotor",
+                "strength": value,
+                "height_factor": height_factor,
+            }
+
+    return best
+
+
+def _wave_zone_position(zone, wave_map, settings):
+    kind = zone["kind"]
+
+    if not getattr(wave_map, "environment_eligible", True):
+        reason = _wave_environment(
+            getattr(wave_map, "environment_message", "")
+        )
+        label = {
+            "Lift": "wave lift",
+            "Sink": "wave sink",
+            "Rotor": "rotor zone",
+        }.get(kind, "wave zone")
+        label = f"{label[0].upper()}{label[1:]}"
+
+        return (
+            "warn",
+            f"{label} is shown here, but the wave gate is closed: {reason}",
+        )
+
+    if kind == "Rotor":
+        if not settings.wave_rotor_enabled:
+            return (
+                "warn",
+                "Rotor zone is shown here, but rotor turbulence is switched "
+                "off in settings.",
+            )
+
+        if zone.get("height_factor", 1.0) <= 0.0:
+            return (
+                "warn",
+                "Rotor zone is shown here, but you are above its turbulent "
+                "layer.",
+            )
+
+        return _rotor_position(settings)
+
+    if kind == "Lift":
+        return ("ok", f"In wave lift ({zone['strength']:+.1f} m/s).")
+
+    return ("bad", f"In wave sink ({zone['strength']:+.1f} m/s).")
+
+
+def _wave_zone_distance(zone):
+    bearing = math.radians(zone.get("bearing_degrees", 0.0))
+    east = zone.get("center_relative_east_m", 0.0)
+    north = zone.get("center_relative_north_m", 0.0)
+    along = east * math.sin(bearing) + north * math.cos(bearing)
+    cross = east * math.cos(bearing) - north * math.sin(bearing)
+    half_length = max(1.0, zone.get("half_length_m", 1.0))
+    half_width = max(1.0, zone.get("half_width_m", 1.0))
+
+    return math.hypot(
+        max(abs(along) - half_length, 0.0),
+        max(abs(cross) - half_width, 0.0),
+    )
+
+
+def _nearest_wave_zone(wave_map, settings, dev_mode):
+    best = None
+    bands = list(getattr(wave_map, "wave_bands", ()) or ())
+    rotors = list(getattr(wave_map, "rotor_zones", ()) or ())
+
+    for band in bands:
+        distance_m = _wave_zone_distance(band)
+        label = (
+            "wave lift"
+            if band.get("kind") == "Lift"
+            else "wave sink"
+        )
+
+        if best is None or distance_m < best["distance_m"]:
+            best = {
+                "distance_m": distance_m,
+                "label": label,
+                "kind": band.get("kind"),
+            }
+
+    if settings.wave_rotor_enabled or dev_mode:
+        for zone in rotors:
+            distance_m = _wave_zone_distance(zone)
+
+            if best is None or distance_m < best["distance_m"]:
+                best = {
+                    "distance_m": distance_m,
+                    "label": "rotor",
+                    "kind": "Rotor",
+                }
+
+    return best
+
+
+def _wave_outside_or_between(wave_map, settings, dev_mode):
+    nearest = _nearest_wave_zone(wave_map, settings, dev_mode)
+
+    if nearest is None:
+        return ("info", "No wave zone reaches you.")
+
+    spacing_m = max(
+        1.0,
+        getattr(wave_map, "band_spacing_m", WAVE_BAND_SPACING_MIN_M),
+    )
+    bands = list(getattr(wave_map, "wave_bands", ()) or ())
+    kinds = {band.get("kind") for band in bands}
+
+    if (
+        nearest["distance_m"] <= spacing_m * WAVE_BETWEEN_ZONE_FRACTION
+        and {"Lift", "Sink"}.issubset(kinds)
+    ):
+        return ("info", "You are between the wave's lift and sink zones.")
+
+    return (
+        "info",
+        f"No wave here: nearest {nearest['label']} is "
+        f"{nearest['distance_m']:.0f} m away.",
+    )
+
+
+def _wave_without_geometry(settings, wave_map, dev_mode):
     sources = [
         source
-        for source in wave_map.regional_sources
+        for source in getattr(wave_map, "regional_sources", ()) or ()
         if not source.get("removing", False)
     ]
 
     if not sources:
-        total = len(wave_map.regional_keys)
+        keys = list(getattr(wave_map, "regional_keys", ()) or ())
+        cells = getattr(wave_map, "regional_cells", {}) or {}
         scanned = sum(
-            wave_map.regional_cells[key]["attempted"]
-            for key in wave_map.regional_keys
+            cells[key].get("attempted", False)
+            for key in keys
+            if key in cells
         )
 
-        if total and scanned < total:
+        if keys and scanned < len(keys):
             return [("info", "Scanning the terrain for ridges...")]
 
         return [("info", "No ridge nearby that could make a wave.")]
 
-    if not wave_map.environment_eligible:
-        return [("bad", _wave_environment(wave_map.environment_message))]
+    if not getattr(wave_map, "environment_eligible", False):
+        return [
+            (
+                "bad",
+                _wave_environment(
+                    getattr(wave_map, "environment_message", "")
+                ),
+            )
+        ]
 
     source = max(
         sources,
-        key=lambda item: (item.get("wind_eligible", False), item["strength"]),
+        key=lambda item: (
+            item.get("wind_eligible", False),
+            item.get("strength", 0.0),
+        ),
     )
 
     if not source.get("wind_eligible", False):
         return [("bad", _wave_wind(wave_map, source))]
 
-    lines = []
-
     if source.get("state") == "candidate":
-        lines.append(("warn", "A wave is forming behind the ridge."))
-    else:
-        lines.append(_wave_position(force_backend))
+        if dev_mode:
+            return [("warn", "A wave is forming behind the ridge.")]
 
-    if wave_map.altitude_factor < LOW_ALTITUDE_FACTOR:
-        lines.append(("warn", "Your altitude is not ideal: wave lift is weak."))
+        return [
+            (
+                "info",
+                "No wave is shown yet: a wave is forming behind the ridge.",
+            )
+        ]
 
-    return lines
+    lines = [
+        (
+            "info",
+            "No wave zone reaches you: the wave is active behind the ridge.",
+        )
+    ]
 
-
-def _wave_position(force_backend):
-    """Where the glider is in the wave right now."""
-    kind = getattr(force_backend, "wave_active_zone_kind", "None")
-    strength = getattr(force_backend, "wave_active_strength_mps", 0.0)
-
-    if getattr(force_backend, "rotor_active", False) or kind == "Rotor":
-        return (
-            "warn",
-            "In rotor: expect turbulence; lift on the upwind side, sink on "
-            "the downwind side.",
+    if getattr(wave_map, "altitude_factor", 1.0) < LOW_ALTITUDE_FACTOR:
+        lines.append(
+            ("warn", "Your altitude is not ideal: wave lift is weak.")
         )
 
-    if kind == "Lift":
-        return ("ok", f"In wave lift ({strength:+.1f} m/s).")
-
-    if kind == "Sink":
-        return ("bad", f"In wave sink ({strength:+.1f} m/s).")
-
-    return (
-        "info",
-        "Wave active, but you are between its lift and sink zones.",
-    )
+    return lines
 
 
 def _wave_environment(message):

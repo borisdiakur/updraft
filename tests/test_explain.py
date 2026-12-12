@@ -14,10 +14,15 @@ def thermal(**overrides):
         "status": "Eligible",
         "distance_m": 0.0,
         "core_radius_m": 100.0,
+        "sink_ring_inner_radius_m": 150.0,
         "sink_ring_outer_radius_m": 200.0,
         "lifecycle_phase": "Mature",
         "lifecycle_factor": 1.0,
         "environment_factor": 1.0,
+        "in_cloud_lift_factor": 1.0,
+        "placement_quality": 1.0,
+        "thermal_height_agl_m": 500.0,
+        "max_height_agl_m": 2000.0,
     }
     item.update(overrides)
     return item
@@ -34,15 +39,31 @@ def thermals(candidates, cloud=None, settings=None, agl_m=800.0):
     )
 
 
+def band(kind, center_east_m=0.0, center_north_m=0.0, strength=1.0):
+    return {
+        "kind": kind,
+        "strength": strength,
+        "center_relative_east_m": center_east_m,
+        "center_relative_north_m": center_north_m,
+        "bearing_degrees": 0.0,
+        "half_length_m": 2000.0,
+        "half_width_m": 1100.0,
+    }
+
+
 def waves(
     sources,
     wind_speed=12.0,
     eligible=True,
     message="steady",
     force_backend=None,
+    wave_bands=(),
+    rotor_zones=(),
+    altitude_factor=1.0,
+    settings=None,
 ):
     return explain_waves(
-        Settings(),
+        settings or Settings(),
         types.SimpleNamespace(
             regional_sources=sources,
             regional_keys=[],
@@ -51,7 +72,10 @@ def waves(
             environment_message=message,
             wind_to_bearing_degrees=90.0,
             wind_speed_mps=wind_speed,
-            altitude_factor=1.0,
+            altitude_factor=altitude_factor,
+            wave_bands=list(wave_bands),
+            rotor_zones=list(rotor_zones),
+            band_spacing_m=2500.0,
         ),
         force_backend,
     )
@@ -73,7 +97,49 @@ class TestExplainThermals(unittest.TestCase):
 
     def test_cloud_reason_hidden_while_in_a_thermal(self):
         lines = thermals([thermal()], cloud=(False, "It is raining."))
-        self.assertEqual(lines, [("ok", "You are in a thermal at full strength.")])
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(lines[0][0], "ok")
+        self.assertIn("In thermal lift", lines[0][1])
+
+    def test_cloud_without_a_drawn_thermal_is_not_reported(self):
+        lines = thermals(
+            [thermal(environment_factor=0.01)],
+            cloud=(True, "Working cumulus."),
+        )
+        self.assertNotIn(
+            "Working cloud overhead: thermal below it.",
+            [text for _, text in lines],
+        )
+
+    def test_faded_top_does_not_claim_full_strength(self):
+        lines = thermals(
+            [
+                thermal(
+                    thermal_height_agl_m=1980.0,
+                    max_height_agl_m=2000.0,
+                    environment_factor=0.4,
+                )
+            ]
+        )
+        texts = [text for _, text in lines]
+        self.assertFalse(any("full strength" in text for text in texts))
+        self.assertIn("Near the top", lines[0][1])
+
+    def test_no_drawn_thermal_is_not_reported_as_lift(self):
+        lines = thermals([thermal(environment_factor=0.01)])
+        texts = [text for _, text in lines]
+        self.assertFalse(any("In thermal lift" in text for text in texts))
+        self.assertIn("too weak", texts[0])
+
+    def test_dev_mode_describes_a_faded_candidate_circle(self):
+        settings = Settings()
+        settings.dev_mode = True
+        lines = thermals(
+            [thermal(thermal_height_agl_m=1980.0, max_height_agl_m=2000.0)],
+            settings=settings,
+        )
+        self.assertEqual(lines[0][0], "warn")
+        self.assertIn("Near the top", lines[0][1])
 
     def test_rejection_is_translated(self):
         lines = thermals([thermal(status="Rejected: precipitation")])
@@ -118,7 +184,47 @@ class TestExplainWaves(unittest.TestCase):
         level, text = self.position("Rotor", -0.5)
         self.assertEqual((level, text[:8]), ("warn", "In rotor"))
         self.assertEqual(self.position("None", rotor_active=True)[1][:8], "In rotor")
-        self.assertIn("between", self.position("None")[1])
+        self.assertNotIn("between", self.position("None")[1])
+
+    def test_drawn_wave_band_wins_over_a_wind_rejection(self):
+        lines = waves(
+            [self.source(wind_eligible=False, crosswind_angle_degrees=20.0)],
+            wave_bands=[band("Lift")],
+        )
+        self.assertEqual(lines[0][0], "ok")
+        self.assertIn("In wave lift", lines[0][1])
+
+    def test_drawn_wave_band_with_closed_gate_is_not_called_no_wave(self):
+        lines = waves(
+            [self.source()],
+            eligible=False,
+            message="precipitation 0.5; wave gate closed",
+            wave_bands=[band("Lift")],
+        )
+        self.assertEqual(lines[0][0], "warn")
+        self.assertIn("gate is closed", lines[0][1])
+        self.assertNotIn("No wave", lines[0][1])
+
+    def test_outside_the_drawn_wave_is_not_between_zones(self):
+        lines = waves(
+            [self.source()],
+            wave_bands=[
+                band("Lift", center_east_m=10000.0),
+                band("Sink", center_east_m=12500.0),
+            ],
+        )
+        self.assertIn("No wave here", lines[0][1])
+        self.assertNotIn("between", lines[0][1])
+
+    def test_gap_between_drawn_bands_is_between_zones(self):
+        lines = waves(
+            [self.source()],
+            wave_bands=[
+                band("Lift", center_east_m=-1250.0),
+                band("Sink", center_east_m=1250.0),
+            ],
+        )
+        self.assertIn("between", lines[0][1])
 
     def test_wrong_wind_angle(self):
         lines = waves([self.source(wind_eligible=False, crosswind_angle_degrees=20.0)])

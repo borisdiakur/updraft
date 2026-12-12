@@ -209,7 +209,12 @@ class ControlPanel:
                 cloud_radar,
             )
         )
-        waves = explain_waves(settings, wave_map, force_backend)
+        waves = explain_waves(
+            settings,
+            wave_map,
+            force_backend,
+            aircraft_state,
+        )
 
         if waves:
             imgui.separator()
