@@ -160,7 +160,8 @@ def _thermal_base(candidate):
             float(candidate.get("lifecycle_factor", 1.0))
             * float(candidate.get("in_cloud_lift_factor", 1.0))
             * float(candidate.get("environment_factor", 1.0))
-            * float(candidate.get("placement_quality", 1.0)),
+            * float(candidate.get("placement_quality", 1.0))
+            * float(candidate.get("fade_factor", 1.0)),
         )
 
     return thermal_intensity(candidate)

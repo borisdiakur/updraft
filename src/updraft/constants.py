@@ -118,6 +118,11 @@ THERMAL_MICROCLIMATE_MIN_FACTOR = 0.75
 THERMAL_MICROCLIMATE_MAX_FACTOR = 1.22
 THERMAL_MICROCLIMATE_FINE_WIND_REDUCTION_MPS = 8.0
 THERMAL_CANDIDATE_RETENTION_MARGIN_M = 1200.0
+# A candidate that stops being selected, crosses retention, or loses its
+# regime/rain footing fades out over this long instead of vanishing in
+# one tick while the glider can still see it. Lifecycle decay and the
+# environment gate still apply on top of the fade.
+THERMAL_CANDIDATE_FADE_SECONDS = 12.0
 
 CLOUD_RADAR_XPLANE_HOST = "127.0.0.1"
 CLOUD_RADAR_XPLANE_PORT = 49000

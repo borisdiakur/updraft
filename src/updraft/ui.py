@@ -1441,7 +1441,9 @@ class ControlPanel:
                 + .9
                 * item.get("lifecycle_factor", 0.0)
                 * self.vertical_factor(item)
-            ) * self.THERMAL_DRIFT_LINE_DIM_FACTOR
+            ) * self.THERMAL_DRIFT_LINE_DIM_FACTOR * item.get(
+                "fade_factor", 1.0
+            )
             colour = imgui.get_color_u32_rgba(
                 red,
                 green,
@@ -1492,7 +1494,7 @@ class ControlPanel:
                 + .9
                 * item.get("lifecycle_factor", 0.0)
                 * self.vertical_factor(item)
-            )
+            ) * item.get("fade_factor", 1.0)
             colour = imgui.get_color_u32_rgba(
                 red,
                 green,

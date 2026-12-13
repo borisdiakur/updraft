@@ -62,6 +62,7 @@ from .constants import (
     CLOUD_THERMAL_LCL_MIN_FACTOR,
     CLOUD_THERMAL_STORM_IN_CLOUD_LIFT_SCALE_HEIGHT_M,
     CLOUD_THERMAL_STRONG_DEPTH_M,
+    THERMAL_CANDIDATE_FADE_SECONDS,
     THERMAL_CANDIDATE_RETENTION_MARGIN_M,
     THERMAL_CORE_RADIUS_MAX_M,
     THERMAL_CORE_RADIUS_MIN_M,
@@ -125,6 +126,7 @@ def thermal_intensity(candidate):
         * candidate.get("in_cloud_lift_factor", 1.0)
         * candidate.get("environment_factor", 1.0)
         * placement_quality
+        * candidate.get("fade_factor", 1.0)
     )
 
 
@@ -232,15 +234,14 @@ class ThermalMap:
             longitude_degrees,
         )
 
-        self.candidates = [
-            candidate
-            for candidate in self.candidates
+        # Past retention a candidate fades out below rather than vanishing
+        # in one tick at the edge of what the glider can see.
+        for candidate in self.candidates:
             if math.hypot(
                 candidate["base_east_m"] - east,
                 candidate["base_north_m"] - north,
-            )
-            <= self.CANDIDATE_RETENTION_RADIUS_M
-        ]
+            ) > self.CANDIDATE_RETENTION_RADIUS_M:
+                self._begin_candidate_fade(candidate)
 
         self._start_scan_if_needed(east, north)
         just_completed = self._scan_due_cells(
@@ -254,9 +255,12 @@ class ThermalMap:
         )
 
         if source != self.source:
-            # Never carry candidates across a regime change; a blue
-            # thermal is not a cloud thermal that lost its cloud.
-            self.candidates = []
+            # Never carry candidates across a regime change as live
+            # thermals; a blue thermal is not a cloud thermal that lost
+            # its cloud. The old regime's candidates fade out in place
+            # instead of popping off the display in one tick.
+            for candidate in self.candidates:
+                self._begin_candidate_fade(candidate)
             self._cloud_revision = -1
             self._cloud_origin = None
             self.source = source
@@ -272,7 +276,9 @@ class ThermalMap:
             )
         elif just_completed or (
             self.scan_generation_complete
-            and not self.candidates
+            and not any(
+                not candidate.get("fading") for candidate in self.candidates
+            )
         ):
             self._select_candidates(
                 east,
@@ -289,17 +295,16 @@ class ThermalMap:
                 settings,
                 cloud_radar,
             )
-            self.candidates = [
-                candidate
-                for candidate in self.candidates
-                if not self._rained_on(
+            for candidate in self.candidates:
+                if self._rained_on(
                     candidate["latitude"],
                     candidate["longitude"],
                     cloud_radar,
-                )
-            ]
+                ):
+                    self._begin_candidate_fade(candidate)
 
         self._apply_environment_gate(weather_state, settings)
+        self._advance_candidate_fades(elapsed_seconds)
         self._update_drifted_positions(
             east,
             north,
@@ -327,6 +332,71 @@ class ThermalMap:
                 f"{scanned}/{len(self.scan_keys)} cells. "
                 f"{self.regime_detail}"
             )
+
+    @staticmethod
+    def _begin_candidate_fade(candidate):
+        """Mark a candidate to fade out instead of disappearing at once.
+
+        Idempotent: a candidate already fading keeps its current factor,
+        so the fade clock is never restarted by repeated marks.
+        Re-selection builds a fresh candidate dict, which cancels a fade
+        that has not finished yet.
+        """
+        candidate["fading"] = True
+        candidate.setdefault("fade_factor", 1.0)
+
+    def _advance_candidate_fades(self, elapsed_seconds):
+        """Run every fading candidate's fade clock; drop it at zero."""
+        step = max(0.0, elapsed_seconds) / max(
+            0.001, THERMAL_CANDIDATE_FADE_SECONDS
+        )
+        retained = []
+
+        for candidate in self.candidates:
+            if candidate.get("fading"):
+                candidate["fade_factor"] = max(
+                    0.0, candidate.get("fade_factor", 1.0) - step
+                )
+
+                if candidate["fade_factor"] <= 0.0:
+                    continue
+
+            retained.append(candidate)
+
+        self.candidates = retained
+
+    def _retain_fading_candidates(
+        self, selected, aircraft_east, aircraft_north
+    ):
+        """Keep not-reselected old candidates as fading, while near.
+
+        Selection rebuilds the candidate list wholesale; without this a
+        thermal the new selection happens to drop (a changed cloud
+        sample, a spacing neighbour, a stale scan cell) vanished in one
+        tick even with the glider inside it. Candidates beyond retention
+        on both their base and their drawn (drifted) position are still
+        dropped outright: the glider cannot see them anyway.
+        """
+        selected_keys = {candidate["key"] for candidate in selected}
+
+        for old in self.candidates:
+            if old["key"] in selected_keys:
+                continue
+
+            base_distance_m = math.hypot(
+                old["base_east_m"] - aircraft_east,
+                old["base_north_m"] - aircraft_north,
+            )
+            drawn_distance_m = old.get("distance_m")
+
+            if base_distance_m <= self.CANDIDATE_RETENTION_RADIUS_M or (
+                drawn_distance_m is not None
+                and drawn_distance_m <= self.CANDIDATE_RETENTION_RADIUS_M
+            ):
+                self._begin_candidate_fade(old)
+                selected.append(old)
+
+        return selected
 
     def _start_scan_if_needed(self, east, north):
         if (
@@ -609,7 +679,9 @@ class ThermalMap:
                 )
             )
 
-        self.candidates = selected
+        self.candidates = self._retain_fading_candidates(
+            selected, aircraft_east, aircraft_north
+        )
 
     def _refresh_terrain_candidates(self, weather, settings, cloud_radar):
         """Keep terrain thermals current between scans.
@@ -909,7 +981,9 @@ class ThermalMap:
 
             selected.append(core)
 
-        self.candidates = selected
+        self.candidates = self._retain_fading_candidates(
+            selected, aircraft_east, aircraft_north
+        )
 
     def _placement_point(
         self,
@@ -1583,6 +1657,8 @@ class ThermalMap:
             "drift_distance_m": 0.0,
             "thermal_height_agl_m": None,
             "status": "Eligible",
+            "fade_factor": 1.0,
+            "fading": False,
             "lifecycle_phase": phase,
             "lifecycle_factor": factor,
             "lifecycle_seconds": seconds,
@@ -1698,6 +1774,8 @@ class ThermalMap:
             "drift_distance_m": 0.0,
             "thermal_height_agl_m": None,
             "status": "Eligible",
+            "fade_factor": 1.0,
+            "fading": False,
             "lifecycle_phase": phase,
             "lifecycle_factor": factor,
             "lifecycle_seconds": seconds,
@@ -2187,6 +2265,7 @@ class ThermalMap:
                 * candidate["in_cloud_lift_factor"]
                 * candidate.get("environment_factor", 1.0)
                 * candidate["bell_lift_factor"]
+                * candidate.get("fade_factor", 1.0)
             )
 
     def _in_cloud_lift_factor(self, candidate, height):

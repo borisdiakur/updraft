@@ -134,7 +134,8 @@ class ThermalDatarefs:
                     min(
                         1.0,
                         candidate["lifecycle_factor"]
-                        * candidate.get("environment_factor", 1.0),
+                        * candidate.get("environment_factor", 1.0)
+                        * candidate.get("fade_factor", 1.0),
                     ),
                 )
 

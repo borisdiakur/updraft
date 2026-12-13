@@ -9,11 +9,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from updraft.constants import (
     CLOUD_THERMAL_BASE_NONE_AGL_M,
     CLOUD_THERMAL_SOURCE_HOLD_SECONDS,
+    THERMAL_CANDIDATE_FADE_SECONDS,
     THERMAL_DRIFT_MAX_DISTANCE_M,
     THERMAL_OVERCAST_COVERAGE_PERCENT,
 )
 from updraft.settings import Settings
-from updraft.thermal_map import ThermalMap, core_lift_factor
+from updraft.thermal_map import ThermalMap, core_lift_factor, thermal_intensity
 
 
 def make_weather(**overrides):
@@ -407,3 +408,151 @@ class TestTerrainRefresh(unittest.TestCase):
         after = next(c for c in tmap.candidates if c["key"] == key)
         self.assertNotEqual(before[0], after["lifecycle_seconds"])
         self.assertLess(after["placement_quality"], before[1])
+
+
+class TestCandidateFading(unittest.TestCase):
+    """A candidate near the glider fades out; it never pops in one tick."""
+
+    def setUp(self):
+        self.tmap = ThermalMap()
+        self.tmap._reference_latitude_degrees = 47.0
+        self.tmap._reference_longitude_degrees = 11.0
+        self.settings = Settings()
+        self.settings.cloud_thermal_coverage = 1.0
+        self.weather = make_weather(wind_speed_mps=0.0)
+
+    def _cloud_tmap(self):
+        radar = StubRadar(cells=[cloud_cell(0.0, 0.0, ratio=0.9)])
+        self.tmap.update(
+            47.0, 11.0, 1200.0, StubTerrain(), self.weather, self.settings,
+            0.25, radar,
+        )
+        self.assertTrue(self.tmap.candidates)
+        return radar
+
+    def _terrain_tmap(self):
+        self.settings.cloud_thermals_enabled = False
+        for _ in range(120):
+            self.tmap.update(
+                47.0, 11.0, 1200.0, StubTerrain(), self.weather,
+                self.settings, 0.25, None,
+            )
+            if self.tmap.scan_generation_complete and self.tmap.candidates:
+                break
+        self.assertTrue(self.tmap.candidates)
+        return self.tmap.candidates[0]
+
+    def test_fade_factor_tapers_intensity_and_expires(self):
+        candidate = {
+            "thermal_height_agl_m": 400.0,
+            "max_height_agl_m": 2000.0,
+            "lifecycle_factor": 1.0,
+            "in_cloud_lift_factor": 1.0,
+            "environment_factor": 1.0,
+            "placement_quality": 1.0,
+            "fade_factor": 0.5,
+        }
+        self.assertAlmostEqual(thermal_intensity(candidate), 0.5)
+
+        self.tmap.candidates = [candidate]
+        self.tmap._begin_candidate_fade(candidate)
+        self.tmap._advance_candidate_fades(THERMAL_CANDIDATE_FADE_SECONDS)
+        self.assertEqual(self.tmap.candidates, [])
+
+    def test_cloud_candidates_fade_when_rederive_drops_them(self):
+        self._cloud_tmap()
+        nearest = min(
+            self.tmap.candidates, key=lambda c: c["base_distance_m"]
+        )
+        key = nearest["key"]
+
+        # The cloud vanishes from the radar and the glider moves far
+        # enough to force a re-derive in a single tick.
+        empty_radar = StubRadar(cells=[])
+        empty_radar.available = True
+        far_latitude = 47.0 + 1500.0 / 111320.0
+        self.tmap.update(
+            far_latitude, 11.0, 1200.0, StubTerrain(), self.weather,
+            self.settings, 0.25, empty_radar,
+        )
+
+        kept = next(c for c in self.tmap.candidates if c["key"] == key)
+        self.assertTrue(kept["fading"])
+        self.assertLess(kept["fade_factor"], 1.0)
+        self.assertGreater(kept["fade_factor"], 0.9)
+        self.assertAlmostEqual(
+            thermal_intensity(kept)
+            / thermal_intensity({**kept, "fade_factor": 1.0}),
+            kept["fade_factor"],
+        )
+
+        for _ in range(60):
+            self.tmap.update(
+                far_latitude, 11.0, 1200.0, StubTerrain(), self.weather,
+                self.settings, 0.25, empty_radar,
+            )
+
+        self.assertNotIn(key, [c["key"] for c in self.tmap.candidates])
+
+    def test_terrain_candidate_fades_when_rained_on(self):
+        candidate = self._terrain_tmap()
+        key = candidate["key"]
+        rain_cell = cloud_cell(
+            candidate["base_east_m"], candidate["base_north_m"], ratio=0.9
+        )
+        rain_cell["precipitation_ratio"] = 0.9
+        radar = StubRadar(cells=[rain_cell])
+
+        self.tmap.update(
+            47.0, 11.0, 1200.0, StubTerrain(), self.weather, self.settings,
+            0.25, radar,
+        )
+
+        kept = next(c for c in self.tmap.candidates if c["key"] == key)
+        self.assertTrue(kept["fading"])
+
+        for _ in range(60):
+            self.tmap.update(
+                47.0, 11.0, 1200.0, StubTerrain(), self.weather,
+                self.settings, 0.25, radar,
+            )
+
+        self.assertNotIn(key, [c["key"] for c in self.tmap.candidates])
+
+    def test_source_switch_fades_the_old_regimes_candidates(self):
+        radar = self._cloud_tmap()
+        self.settings.cloud_thermals_enabled = False
+
+        for _ in range(80):
+            self.tmap.update(
+                47.0, 11.0, 1200.0, StubTerrain(), self.weather,
+                self.settings, 0.25, radar,
+            )
+            if self.tmap.source == "terrain":
+                break
+
+        self.assertEqual(self.tmap.source, "terrain")
+        cloud_candidates = [
+            c for c in self.tmap.candidates if c.get("cloud_sourced")
+        ]
+        self.assertTrue(cloud_candidates)
+        self.assertTrue(all(c["fading"] for c in cloud_candidates))
+
+    def test_candidate_past_retention_fades_then_expires(self):
+        candidate = self._terrain_tmap()
+        key = candidate["key"]
+        far_latitude = 47.0 + 6000.0 / 111320.0
+
+        self.tmap.update(
+            far_latitude, 11.0, 1200.0, StubTerrain(), self.weather,
+            self.settings, 0.25, None,
+        )
+        self.assertIn(key, [c["key"] for c in self.tmap.candidates])
+
+        for _ in range(60):
+            self.tmap.update(
+                far_latitude, 11.0, 1200.0, StubTerrain(), self.weather,
+                self.settings, 0.25, None,
+            )
+
+        self.assertNotIn(key, [c["key"] for c in self.tmap.candidates])
