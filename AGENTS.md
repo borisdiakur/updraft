@@ -8,14 +8,8 @@ The goal is believable, controllable soaring logic while preserving X-Plane base
 
 ## Environment
 
-- Repository root: `Updraft`
-- Development environment: WSL
-- X-Plane Windows path: `C:\Games\X-Plane 12`
-- WSL X-Plane path: `/mnt/c/Games/X-Plane 12`
-- Plugin deployment destination: `/mnt/c/Games/X-Plane 12/Resources/plugins/PythonPlugins`
 - XPPython3: 4.7.0
 - Embedded Python: 3.12.2 (`imgui` installed in XPPython3 Python)
-- Plugin log: `C:\Games\X-Plane 12\XPPython3Log.txt`
 
 ## Layout
 
@@ -42,19 +36,6 @@ Run the unit test suite from the repository root:
 python3 -m unittest discover -s tests
 ```
 
-## Normal deployment
+## Deployment
 
-Copy `src/PI_Updraft.py` and `src/updraft/` into `/mnt/c/Games/X-Plane 12/Resources/plugins/PythonPlugins/`:
-
-```bash
-cp src/PI_Updraft.py "/mnt/c/Games/X-Plane 12/Resources/plugins/PythonPlugins/PI_Updraft.py"
-cp -r src/updraft "/mnt/c/Games/X-Plane 12/Resources/plugins/PythonPlugins/"
-```
-
-Reload in X-Plane:
-
-```text
-Plugins → XPPython3 → Reload Scripts
-```
-
-Use a full X-Plane restart only after changing XPPython3/native plugins or when the simulator/plugin state is unstable.
+Deployment is handled manually.
