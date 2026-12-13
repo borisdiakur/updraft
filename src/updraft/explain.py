@@ -802,18 +802,25 @@ def _wave_wind(wave_map, source):
     if wave_map.wind_to_bearing_degrees is None:
         return "Wind is not available yet."
 
-    if wave_map.wind_speed_mps < WAVE_MIN_CROSSWIND_MPS:
-        return (
-            f"No wave: wind is too weak ({wave_map.wind_speed_mps:.0f} of "
-            f"{WAVE_MIN_CROSSWIND_MPS:.0f} m/s needed)."
-        )
-
     angle = source.get("crosswind_angle_degrees")
 
     if angle is not None and angle < WAVE_MIN_CROSSWIND_ANGLE_DEGREES:
         return (
             "No wave: the wind does not cross the ridge at the right "
             "angle."
+        )
+
+    # Eligibility is gated on the across-ridge component, matching
+    # WaveMap._set_source_eligibility.
+    across_mps = wave_map.wind_speed_mps
+
+    if angle is not None:
+        across_mps *= math.sin(math.radians(angle))
+
+    if across_mps < WAVE_MIN_CROSSWIND_MPS:
+        return (
+            f"No wave: wind across the ridge is too weak "
+            f"({across_mps:.0f} of {WAVE_MIN_CROSSWIND_MPS:.0f} m/s needed)."
         )
 
     return "No wave: the wind is not suitable for this ridge."

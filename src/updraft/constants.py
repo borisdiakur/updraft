@@ -263,9 +263,11 @@ WAVE_CREST_CANDIDATES_PER_LINE = 6
 WAVE_CREST_CANDIDATE_SEPARATION_M = 2000.0
 WAVE_CREST_CHAIN_DRIFT_PENALTY_M = 30.0
 WAVE_CREST_SHADOW_M = 6000.0
-WAVE_WIND_STRENGTH_FLOOR = 0.5
 WAVE_REPOSITION_JUMP_M = 2000.0
 WAVE_REPOSITION_GRACE_SECONDS = 60.0
+# Strength and eligibility use the wind component across the ridge
+# (total wind times sin of the crosswind angle): none at the minimum,
+# full at the strong value.
 WAVE_MIN_CROSSWIND_MPS = 7.7
 WAVE_MIN_CROSSWIND_ANGLE_DEGREES = 60.0
 WAVE_STRONG_CROSSWIND_MPS = 25.0
@@ -282,13 +284,22 @@ WAVE_PRIMARY_DECAY_FACTOR = 0.72
 WAVE_REINFORCED_STRENGTH_MAX = 1.0
 WAVE_MAX_CONVECTIVE_CLIMB_MPS = 2.5
 WAVE_MAX_PRECIPITATION_RATE = 0.05
+# Low-level wave envelope: this share near the ground (where X-Plane's
+# own ridge lift also acts), then a smoothstep ramp from
+# WAVE_ALTITUDE_MINIMUM_AGL_M to full strength. The floor is applied with
+# max(), so the envelope stays monotonic.
 WAVE_ALTITUDE_MINIMUM_AGL_M = 150.0
+WAVE_ALTITUDE_GROUND_FLOOR = 0.20
 WAVE_ALTITUDE_FULL_STRENGTH_AGL_M = 750.0
 WAVE_ALTITUDE_TOP_FADE_START_MSL_M = 8000.0
 WAVE_ALTITUDE_TOP_M = 12000.0
 WAVE_BAND_COUNT = 6
 WAVE_BAND_SPACING_MIN_M = 2500.0
 WAVE_BAND_SPACING_MAX_M = 5000.0
+# Band centres sit at multiples of the spacing, so a wind change would
+# otherwise teleport the far bands by kilometres in one tick. The spacing
+# used for geometry eases toward the wind-derived value over this time.
+WAVE_BAND_SPACING_TRANSITION_SECONDS = 8.0
 WAVE_BAND_HALF_WIDTH_FRACTION = 0.44
 # Share of a lift/sink zone, along and across it, that has full strength.
 WAVE_ZONE_CORE_ALONG_FRACTION = 0.5

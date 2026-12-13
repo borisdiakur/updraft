@@ -8,10 +8,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from updraft.constants import (
     RIDGE_TOP_PROXY_AGL_M,
+    WAVE_ALTITUDE_GROUND_FLOOR,
+    WAVE_ALTITUDE_MINIMUM_AGL_M,
     WAVE_ALTITUDE_FULL_STRENGTH_AGL_M,
     WAVE_ALTITUDE_TOP_M,
+    WAVE_BAND_SPACING_MAX_M,
+    WAVE_MIN_CROSSWIND_MPS,
     WAVE_REGIONAL_PROBE_MAX_ATTEMPTS,
     WAVE_SHAPE_MAX_STATIONS,
+    WAVE_STRONG_CROSSWIND_MPS,
     WAVE_WIND_MAX_DIRECTION_SPREAD_DEGREES,
     WAVE_WIND_MAX_SPEED_RANGE_MPS,
     WAVE_WIND_MIN_HISTORY_SECONDS,
@@ -126,6 +131,146 @@ class TestWaveMap(unittest.TestCase):
             1.0,
         )
         self.assertEqual(wmap._altitude_factor(WAVE_ALTITUDE_TOP_M, 5000.0), 0.0)
+
+    def test_altitude_factor_is_monotonic_near_the_ground(self):
+        # Regression: the low branch once reached ~1.0 at 149 m and the
+        # smoothstep branch restarted at 0 at 150 m.
+        wmap = WaveMap()
+        factors = [
+            wmap._altitude_factor(2000.0, agl_m)
+            for agl_m in (0.0, 75.0, 149.0, 150.0, 151.0, 300.0, 500.0, 750.0)
+        ]
+
+        self.assertEqual(factors, sorted(factors))
+        self.assertAlmostEqual(
+            wmap._altitude_factor(2000.0, WAVE_ALTITUDE_MINIMUM_AGL_M),
+            WAVE_ALTITUDE_GROUND_FLOOR,
+        )
+        self.assertAlmostEqual(
+            wmap._altitude_factor(2000.0, WAVE_ALTITUDE_MINIMUM_AGL_M - 1.0),
+            WAVE_ALTITUDE_GROUND_FLOOR,
+        )
+
+    def test_wind_strength_factor_ramps_from_zero_at_minimum(self):
+        wmap = WaveMap()
+
+        self.assertEqual(wmap._wind_strength_factor(0.0), 0.0)
+        self.assertEqual(
+            wmap._wind_strength_factor(WAVE_MIN_CROSSWIND_MPS), 0.0
+        )
+        self.assertEqual(
+            wmap._wind_strength_factor(WAVE_STRONG_CROSSWIND_MPS), 1.0
+        )
+        self.assertEqual(wmap._wind_strength_factor(100.0), 1.0)
+        self.assertAlmostEqual(
+            wmap._wind_strength_factor(
+                0.5 * (WAVE_MIN_CROSSWIND_MPS + WAVE_STRONG_CROSSWIND_MPS)
+            ),
+            0.5,
+        )
+
+    def _eligible_source(self, wmap, bearing_degrees):
+        source = {"bearing_degrees": bearing_degrees, "terrain_strength": 1.0}
+        wmap._set_source_eligibility(source)
+        return source
+
+    def test_source_strength_uses_the_across_ridge_wind(self):
+        wmap = WaveMap()
+        wmap.environment_eligible = True
+        wmap.environment_message = "steady"
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+
+        square = self._eligible_source(wmap, 0.0)
+        self.assertTrue(square["wind_eligible"])
+        self.assertAlmostEqual(
+            square["strength"],
+            wmap._wind_strength_factor(15.0),
+        )
+
+        # 60 degrees of crosswind axis difference: same total wind, but
+        # the across-ridge component (and so the strength) is less.
+        oblique = self._eligible_source(wmap, 30.0)
+        self.assertTrue(oblique["wind_eligible"])
+        self.assertLess(oblique["strength"], square["strength"])
+
+        # Fast enough overall, too weak across this ridge: ineligible.
+        wmap.wind_speed_mps = 8.0
+        weak = self._eligible_source(wmap, 30.0)
+        self.assertFalse(weak["wind_eligible"])
+        self.assertIn("cross-ridge wind", weak["eligibility_message"])
+
+    def test_band_spacing_eases_toward_a_new_wind(self):
+        wmap = self._map_with_wind()
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+
+        wmap._build_geometry(0.25)
+        initial = wmap.band_spacing_m
+        self.assertAlmostEqual(initial, wmap._band_spacing())
+
+        wmap.wind_speed_mps = WAVE_STRONG_CROSSWIND_MPS
+        wmap._build_geometry(0.25)
+
+        # One tick moves the far bands only part of the way.
+        self.assertGreater(wmap.band_spacing_m, initial)
+        self.assertLess(wmap.band_spacing_m, WAVE_BAND_SPACING_MAX_M)
+
+        for _ in range(400):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            wmap.band_spacing_m, WAVE_BAND_SPACING_MAX_M, delta=1.0
+        )
+
+    def test_elevation_gap_fill_interpolates_the_interior_only(self):
+        filled = WaveMap._fill_elevation_gaps(
+            {
+                (0, 0): 0.0,
+                (2, 0): 100.0,
+                (0, 2): 0.0,
+                (2, 2): 100.0,
+            }
+        )
+
+        self.assertEqual(filled[(1, 0)], 50.0)
+        self.assertEqual(filled[(1, 1)], 50.0)
+        self.assertNotIn((3, 0), filled)
+        self.assertNotIn((-1, 0), filled)
+
+    def test_elevation_smoothing_keeps_a_linear_slope(self):
+        smoothed = WaveMap._smoothed_elevations(
+            {(x_index, 0): x_index * 100.0 for x_index in range(5)}
+        )
+
+        self.assertEqual(smoothed[(2, 0)], 200.0)
+
+    def test_candidates_bridge_an_interior_missing_lee_cell(self):
+        wmap = self._map_with_wind()
+        wmap.regional_bounds = (0, 0, 0, 0)
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        cells = {}
+
+        for y_index in range(6):
+            for x_index, elevation in (
+                (-1, 900.0),
+                (0, 1000.0),
+                (2, 400.0),
+                (3, 400.0),
+            ):
+                cells[(x_index, y_index)] = {
+                    "sample": {
+                        "elevation_msl_m": elevation,
+                        "is_wet": False,
+                    }
+                }
+            cells[(1, y_index)] = {"sample": None}
+
+        candidates = wmap._candidates(cells)
+
+        self.assertEqual(len(candidates), 1)
+        self.assertGreater(candidates[0]["mean_drop_m"], 0.0)
 
     def test_direction_spread_handles_north_wraparound(self):
         wmap = WaveMap()

@@ -53,6 +53,7 @@ class WaveMap:
         self.seconds_since_detection = 0.0
         self.blocked_source_count = 0
         self.band_spacing_m = WAVE_BAND_SPACING_MIN_M
+        self._smoothed_band_spacing_m = None
 
     def update(
         self,
@@ -238,21 +239,22 @@ class WaveMap:
     def _altitude_factor(self, altitude_msl_m, agl_m):
         agl_m = max(0.0, float(agl_m))
 
-        if agl_m < WAVE_ALTITUDE_MINIMUM_AGL_M:
-            low_factor = max(
-                0.20,
-                agl_m / max(1.0, WAVE_ALTITUDE_MINIMUM_AGL_M),
-            )
-        elif agl_m >= WAVE_ALTITUDE_FULL_STRENGTH_AGL_M:
-            low_factor = 1.0
-        else:
-            low_factor = self._smoothstep(
+        # Ground floor, then the smoothstep ramp above the minimum AGL.
+        # (The previous form ramped up to ~1.0 below the minimum and then
+        # restarted the smoothstep at 0 there, so the factor fell off a
+        # cliff at 150 m.) Taking the max keeps the calibrated ramp above
+        # ~266 m unchanged and the whole envelope monotonic.
+        low_factor = max(
+            WAVE_ALTITUDE_GROUND_FLOOR,
+            self._smoothstep(
                 (agl_m - WAVE_ALTITUDE_MINIMUM_AGL_M)
-                / (
+                / max(
+                    1.0,
                     WAVE_ALTITUDE_FULL_STRENGTH_AGL_M
-                    - WAVE_ALTITUDE_MINIMUM_AGL_M
+                    - WAVE_ALTITUDE_MINIMUM_AGL_M,
                 )
-            )
+            ),
+        )
 
         altitude_msl_m = float(altitude_msl_m)
 
@@ -414,18 +416,101 @@ class WaveMap:
 
     # Terrain assessment -------------------------------------------------
 
+    @staticmethod
+    def _fill_elevation_gaps(elevations):
+        """Interior missing cells interpolated from their row, then column.
+
+        Cells outside the sampled span are left missing: extending the
+        terrain flat past the scan edge is the caller's business, and a
+        filled value there could invent a drop no probe measured. Row
+        fills feed the column pass, so a hole surrounded on both axes is
+        still bridged.
+        """
+        filled = dict(elevations)
+
+        # Along each axis in turn: group cells by the other coordinate,
+        # then interpolate between consecutive known cells on the line.
+        for along_axis in (0, 1):
+            across_axis = 1 - along_axis
+            lines = {}
+
+            for key in list(filled):
+                lines.setdefault(key[across_axis], []).append(key)
+
+            for keys in lines.values():
+                keys.sort(key=lambda key: key[along_axis])
+
+                for first, second in zip(keys, keys[1:]):
+                    span = second[along_axis] - first[along_axis]
+
+                    if span <= 1:
+                        continue
+
+                    first_value = filled[first]
+                    second_value = filled[second]
+
+                    for step in range(1, span):
+                        key = list(first)
+                        key[along_axis] = first[along_axis] + step
+                        key = tuple(key)
+
+                        if key not in filled:
+                            filled[key] = first_value + (
+                                second_value - first_value
+                            ) * step / span
+
+        return filled
+
+    @staticmethod
+    def _smoothed_elevations(elevations):
+        """One light cross-shaped smoothing pass (centre weight 2).
+
+        Single 500 m cells are noisy drop measurements; this keeps a
+        linear slope unchanged while softening one-cell spikes. Weights
+        renormalise over whichever neighbours are present.
+        """
+        smoothed = {}
+
+        for (x_index, y_index), elevation in elevations.items():
+            total = 2.0 * elevation
+            weight = 2.0
+
+            for neighbor_key in (
+                (x_index + 1, y_index),
+                (x_index - 1, y_index),
+                (x_index, y_index + 1),
+                (x_index, y_index - 1),
+            ):
+                neighbor = elevations.get(neighbor_key)
+
+                if neighbor is not None:
+                    total += neighbor
+                    weight += 1.0
+
+            smoothed[(x_index, y_index)] = total / weight
+
+        return smoothed
+
     def _candidates(self, cells):
         if self.wind_to_bearing_degrees is None or self.regional_bounds is None:
             return []
 
-        elevations = {
+        sampled = {
             key: cell["sample"]["elevation_msl_m"]
             for key, cell in cells.items()
             if self._dry(cell)
         }
 
-        if len(elevations) < WAVE_MIN_CREST_POINTS:
+        if len(sampled) < WAVE_MIN_CREST_POINTS:
             return []
+
+        # Interior holes (a missed probe, a wet cell inside the scan) are
+        # bridged by interpolation, then everything gets one light
+        # smoothing pass so a single noisy cell cannot set the drop.
+        # Crests are still only reported on genuinely sampled cells.
+        elevations = self._smoothed_elevations(
+            self._fill_elevation_gaps(sampled)
+        )
 
         wind_x, wind_y = self._vector(self.wind_to_bearing_degrees, 1.0)
         cross_x, cross_y = wind_y, -wind_x
@@ -441,7 +526,9 @@ class WaveMap:
         ]
         lines = {}
 
-        for (x_index, y_index), elevation in elevations.items():
+        for x_index, y_index in sampled:
+            elevation = elevations[(x_index, y_index)]
+
             # A crest has no higher ground just upwind. Without this the
             # whole lee flank of a mountain counts as a crest.
             if any(
@@ -470,7 +557,11 @@ class WaveMap:
                 )
 
                 if downwind is None:
-                    continue
+                    # The lee profile ends at unscanned terrain. Interior
+                    # holes were filled above, so a missing cell here is
+                    # past the sampled ground: do not skip over it to a
+                    # distant low cell and call the difference a drop.
+                    break
 
                 drop = elevation - downwind
 
@@ -973,23 +1064,19 @@ class WaveMap:
             min(1.0, relief_factor * span_factor),
         )
 
-    def _wind_strength_factor(self):
-        if self.wind_speed_mps <= WAVE_MIN_CROSSWIND_MPS:
-            return WAVE_WIND_STRENGTH_FLOOR
+    def _wind_strength_factor(self, across_mps):
+        """Share of full strength from the across-ridge wind component.
 
-        fraction = min(
+        Zero at the minimum crosswind and one at the strong value, with
+        no floor: a just-eligible wind makes a just-visible wave instead
+        of jumping straight to half strength at the gate.
+        """
+        fraction = (across_mps - WAVE_MIN_CROSSWIND_MPS) / max(
             1.0,
-            (self.wind_speed_mps - WAVE_MIN_CROSSWIND_MPS)
-            / max(
-                1.0,
-                WAVE_STRONG_CROSSWIND_MPS - WAVE_MIN_CROSSWIND_MPS,
-            ),
+            WAVE_STRONG_CROSSWIND_MPS - WAVE_MIN_CROSSWIND_MPS,
         )
 
-        return (
-            WAVE_WIND_STRENGTH_FLOOR
-            + (1.0 - WAVE_WIND_STRENGTH_FLOOR) * fraction
-        )
+        return max(0.0, min(1.0, fraction))
 
     # Source lifecycle ---------------------------------------------------
 
@@ -1745,14 +1832,6 @@ class WaveMap:
         )
         source["crosswind_angle_degrees"] = crosswind_angle
 
-        if self.wind_speed_mps < WAVE_MIN_CROSSWIND_MPS:
-            source["wind_eligible"] = False
-            source["eligibility_message"] = (
-                f"wind {self.wind_speed_mps:.1f} m/s; needs "
-                f"{WAVE_MIN_CROSSWIND_MPS:.1f} m/s"
-            )
-            return
-
         if crosswind_angle < WAVE_MIN_CROSSWIND_ANGLE_DEGREES:
             source["wind_eligible"] = False
             source["eligibility_message"] = (
@@ -1761,13 +1840,27 @@ class WaveMap:
             )
             return
 
-        strength = max(
-            0.05,
-            min(
-                1.0,
+        # Gate and strength use the component across this ridge, not the
+        # total wind: an oblique wind that is fast overall but weak
+        # across the crest forces only a weak wave.
+        across_mps = self.wind_speed_mps * math.sin(
+            math.radians(crosswind_angle)
+        )
+
+        if across_mps < WAVE_MIN_CROSSWIND_MPS:
+            source["wind_eligible"] = False
+            source["eligibility_message"] = (
+                f"cross-ridge wind {across_mps:.1f} m/s; needs "
+                f"{WAVE_MIN_CROSSWIND_MPS:.1f} m/s"
+            )
+            return
+
+        strength = min(
+            1.0,
+            max(
+                0.0,
                 source["terrain_strength"]
-                * self._wind_strength_factor()
-                * math.sin(math.radians(crosswind_angle)),
+                * self._wind_strength_factor(across_mps),
             ),
         )
         source["strength"] = strength
@@ -1823,7 +1916,7 @@ class WaveMap:
         self.wave_bands = []
         self.rotor_zones = []
         self.blocked_source_count = 0
-        self.band_spacing_m = self._band_spacing()
+        self._advance_band_spacing(elapsed_seconds)
 
         if not self.blocking_sorted:
             self.blocking_cells.sort(reverse=True)
@@ -1932,6 +2025,31 @@ class WaveMap:
             (band["strength"] for band in self.wave_bands),
             default=0.0,
         )
+
+    def _advance_band_spacing(self, elapsed_seconds):
+        """Ease the geometry spacing toward the wind-derived target.
+
+        Band centres sit at multiples of the spacing, so an unsmoothed
+        wind change teleports the far bands. The first build takes the
+        target as-is (no startup lag); `_band_spacing` itself stays the
+        instantaneous target used for detection-time span scaling.
+        """
+        target = self._band_spacing()
+
+        if self._smoothed_band_spacing_m is None:
+            self._smoothed_band_spacing_m = target
+        else:
+            alpha = self._transition_alpha(
+                max(0.0, float(elapsed_seconds)),
+                WAVE_BAND_SPACING_TRANSITION_SECONDS,
+            )
+            self._smoothed_band_spacing_m += (
+                target - self._smoothed_band_spacing_m
+            ) * alpha
+
+        self.band_spacing_m = self._smoothed_band_spacing_m
+
+        return self.band_spacing_m
 
     def _band_spacing(self):
         """Half wavelength; lee wavelength grows with wind speed."""
