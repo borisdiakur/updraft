@@ -8,6 +8,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from updraft.constants import (
     CLOUD_THERMAL_BASE_NONE_AGL_M,
+    CLOUD_THERMAL_MAX_PRECIPITATION,
     CLOUD_THERMAL_SOURCE_HOLD_SECONDS,
     THERMAL_CANDIDATE_FADE_SECONDS,
     THERMAL_DRIFT_MAX_DISTANCE_M,
@@ -204,8 +205,28 @@ class TestThermalMap(unittest.TestCase):
             tmap._automatic_rejection(make_weather(solar_elevation_degrees=2.0), settings),
             "Rejected: sun below thermal threshold",
         )
+        # The thermal gate uses the shared precipitation threshold
+        # (CLOUD_THERMAL_MAX_PRECIPITATION), not a tighter 0.05: 0.20
+        # passes, anything above 0.35 rejects.
+        self.assertIsNone(
+            tmap._automatic_rejection(
+                make_weather(
+                    precipitation_on_aircraft_ratio=(
+                        CLOUD_THERMAL_MAX_PRECIPITATION - 0.05
+                    )
+                ),
+                settings,
+            )
+        )
         self.assertEqual(
-            tmap._automatic_rejection(make_weather(precipitation_on_aircraft_ratio=0.2), settings),
+            tmap._automatic_rejection(
+                make_weather(
+                    precipitation_on_aircraft_ratio=(
+                        CLOUD_THERMAL_MAX_PRECIPITATION + 0.05
+                    )
+                ),
+                settings,
+            ),
             "Rejected: precipitation",
         )
 
@@ -440,6 +461,9 @@ class TestCandidateFading(unittest.TestCase):
             if self.tmap.scan_generation_complete and self.tmap.candidates:
                 break
         self.assertTrue(self.tmap.candidates)
+        # Let the new candidates finish fading in, so fade-out tests
+        # start from full strength.
+        self.tmap._advance_candidate_fades(THERMAL_CANDIDATE_FADE_SECONDS)
         return self.tmap.candidates[0]
 
     def test_fade_factor_tapers_intensity_and_expires(self):
@@ -459,8 +483,67 @@ class TestCandidateFading(unittest.TestCase):
         self.tmap._advance_candidate_fades(THERMAL_CANDIDATE_FADE_SECONDS)
         self.assertEqual(self.tmap.candidates, [])
 
+    def test_new_cloud_candidates_fade_in(self):
+        radar = self._cloud_tmap()
+        factors = [c["fade_factor"] for c in self.tmap.candidates]
+        self.assertTrue(self.tmap.candidates)
+        self.assertTrue(all(0.0 < factor < 0.1 for factor in factors))
+
+        nearest = min(
+            self.tmap.candidates, key=lambda c: c["base_distance_m"]
+        )
+        self.assertAlmostEqual(
+            thermal_intensity(nearest)
+            / thermal_intensity({**nearest, "fade_factor": 1.0}),
+            nearest["fade_factor"],
+        )
+
+        for _ in range(60):
+            self.tmap.update(
+                47.0, 11.0, 1200.0, StubTerrain(), self.weather,
+                self.settings, 0.25, radar,
+            )
+
+        self.assertTrue(
+            all(c["fade_factor"] == 1.0 for c in self.tmap.candidates)
+        )
+
+    def test_reselection_carries_the_fade_level(self):
+        radar = self._cloud_tmap()
+        self.tmap._advance_candidate_fades(
+            THERMAL_CANDIDATE_FADE_SECONDS / 2.0
+        )
+        key = self.tmap.candidates[0]["key"]
+        level = self.tmap.candidates[0]["fade_factor"]
+        self.assertGreater(level, 0.4)
+        self.assertLess(level, 0.6)
+
+        # A forced re-derive rebuilds the dicts; the fade level must
+        # carry over instead of restarting at 0 or popping back to 1.
+        self.tmap._cloud_origin = (99999.0, 99999.0)
+        self.tmap._select_cloud_candidates(
+            0.0, 0.0, 1200.0, self.weather, self.settings, radar
+        )
+        kept = next(c for c in self.tmap.candidates if c["key"] == key)
+        self.assertAlmostEqual(kept["fade_factor"], level)
+        self.assertFalse(kept["fading"])
+
+        # A fading candidate that gets reselected resumes fading in
+        # from its current level rather than popping to full.
+        kept["fading"] = True
+        kept["fade_factor"] = 0.4
+        self.tmap._cloud_origin = (99999.0, 99999.0)
+        self.tmap._select_cloud_candidates(
+            0.0, 0.0, 1200.0, self.weather, self.settings, radar
+        )
+        revived = next(c for c in self.tmap.candidates if c["key"] == key)
+        self.assertAlmostEqual(revived["fade_factor"], 0.4)
+        self.assertFalse(revived["fading"])
+
     def test_cloud_candidates_fade_when_rederive_drops_them(self):
         self._cloud_tmap()
+        # Mature the fade-in first so the fade-out starts at full strength.
+        self.tmap._advance_candidate_fades(THERMAL_CANDIDATE_FADE_SECONDS)
         nearest = min(
             self.tmap.candidates, key=lambda c: c["base_distance_m"]
         )

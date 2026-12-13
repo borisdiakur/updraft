@@ -7,6 +7,7 @@ from .constants import (
     CLOUD_RADAR_ASSUMED_SPACING_M,
     CLOUD_RADAR_MAX_DRAW_SPACING_M,
     CLOUD_RADAR_MIN_DRAW_SPACING_M,
+    CLOUD_THERMAL_MAX_PRECIPITATION,
     LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
     METERS_PER_DEGREE_LATITUDE,
 )
@@ -1146,7 +1147,11 @@ class ControlPanel:
             cover = cell["cloud_ratio"] * (
                 1.0 - (0.70 * cell["age_fraction"])
             )
-            wet = cell["precipitation_ratio"] > 0.0
+            # Tint only cells raining hard enough to matter (the same
+            # threshold the thermal gates use), not any trace of rain.
+            wet = (
+                cell["precipitation_ratio"] > CLOUD_THERMAL_MAX_PRECIPITATION
+            )
             old_cover, old_wet = squares.get(key, (0.0, False))
             squares[key] = (max(old_cover, cover), old_wet or wet)
 

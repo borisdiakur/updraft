@@ -37,6 +37,37 @@ NEAR_TOP_FRACTION = 0.85
 # the map does not draw.
 VISIBLE_LIFT_FRACTION = 0.04
 WAVE_BETWEEN_ZONE_FRACTION = 0.12
+# A nearest-zone/thermal distance (and direction) is only worth stating
+# when the thing is actually on the map: within the diagnostic map's
+# half-range of the glider (ui.DIAGNOSTIC_MAP_RANGE_M), on top of the
+# strength visibility threshold above.
+VISIBLE_RANGE_M = 4000.0
+COMPASS_POINTS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+
+
+def _compass_direction(east_m, north_m):
+    """8-wind compass point for a relative position (N/NE/E/...)."""
+    bearing_degrees = (math.degrees(math.atan2(east_m, north_m)) + 360.0) % 360.0
+    return COMPASS_POINTS[int((bearing_degrees + 22.5) // 45.0) % 8]
+
+
+def _point_on_map(east_m, north_m, heading_degrees=None):
+    """Whether a point falls on the square diagnostic map.
+
+    With a heading this is the rotated square the UI draws into; without
+    one it falls back to the plain range circle.
+    """
+    if heading_degrees is None:
+        return math.hypot(east_m, north_m) <= VISIBLE_RANGE_M
+
+    radians = math.radians(heading_degrees)
+    screen_east_m = east_m * math.cos(radians) - north_m * math.sin(radians)
+    screen_north_m = north_m * math.cos(radians) + east_m * math.sin(radians)
+
+    return (
+        abs(screen_east_m) <= VISIBLE_RANGE_M
+        and abs(screen_north_m) <= VISIBLE_RANGE_M
+    )
 
 THERMAL_REJECTIONS = (
     ("weather unavailable", "Weather data is not available yet."),
@@ -49,7 +80,6 @@ THERMAL_REJECTIONS = (
 
 WAVE_ENVIRONMENT_REASONS = (
     ("weather unavailable", "Weather data is not available yet."),
-    ("precipitation", "Rain stops wave lift."),
     ("cumulonimbus", "Thunderstorms stop wave lift."),
     ("convective climb", "Thermals are active; wave lift is held off."),
     ("collecting wind", "Measuring the wind; wave lift starts shortly."),
@@ -117,6 +147,7 @@ def explain_thermals(
         candidates,
         settings,
         dev_mode,
+        heading_degrees=getattr(aircraft_state, "true_heading_degrees", None),
     )
 
     if cloud is not None:
@@ -230,7 +261,7 @@ def _thermal_state(candidate, settings):
     }
 
 
-def _nearest_thermal(candidates, settings, dev_mode):
+def _nearest_thermal(candidates, settings, dev_mode, heading_degrees=None):
     if not candidates:
         return [("info", "No thermal found near you yet.")], False, False
 
@@ -264,25 +295,25 @@ def _nearest_thermal(candidates, settings, dev_mode):
             key=lambda state: state["distance_m"],
         )
         return (
-            _thermal_lines(chosen, settings, dev_mode),
+            _thermal_lines(chosen, settings, dev_mode, heading_degrees),
             chosen["in_core"],
             bool(states),
         )
 
     if visible_lift:
         chosen = max(visible_lift, key=lambda state: state["lift_strength"])
-        return _thermal_lines(chosen, settings, dev_mode), True, True
+        return _thermal_lines(chosen, settings, dev_mode, heading_degrees), True, True
 
     if visible_sink:
         chosen = max(visible_sink, key=lambda state: -state["sink_strength"])
-        return _thermal_lines(chosen, settings, dev_mode), False, True
+        return _thermal_lines(chosen, settings, dev_mode, heading_degrees), False, True
 
     local_core = [state for state in states if state["in_core"]]
 
     if local_core:
         chosen = min(local_core, key=lambda state: state["distance_m"])
         return (
-            _thermal_lines(chosen, settings, dev_mode),
+            _thermal_lines(chosen, settings, dev_mode, heading_degrees),
             True,
             map_visible,
         )
@@ -291,15 +322,15 @@ def _nearest_thermal(candidates, settings, dev_mode):
         visible = [state for state in states if state["map_visible"]]
         chosen = min(visible, key=lambda state: state["distance_m"])
         return (
-            _thermal_lines(chosen, settings, dev_mode),
+            _thermal_lines(chosen, settings, dev_mode, heading_degrees),
             False,
             True,
         )
 
-    return [("info", "No thermal lift is shown nearby.")], False, False
+    return [("info", "No thermal nearby.")], False, False
 
 
-def _thermal_lines(state, settings, dev_mode):
+def _thermal_lines(state, settings, dev_mode, heading_degrees=None):
     candidate = state["candidate"]
     threshold = VISIBLE_LIFT_FRACTION * max(
         0.0,
@@ -401,9 +432,28 @@ def _thermal_lines(state, settings, dev_mode):
                 )
             )
     else:
-        lines.append(
-            ("info", f"Nearest thermal is {state['distance_m']:.0f} m away.")
-        )
+        # Only state a distance/direction for a thermal that is actually
+        # on the map; an off-map candidate is not visible to describe.
+        east_m = candidate.get("relative_east_m")
+        north_m = candidate.get("relative_north_m")
+
+        if east_m is None or north_m is None:
+            on_map = state["distance_m"] <= VISIBLE_RANGE_M
+            direction = None
+        else:
+            on_map = _point_on_map(east_m, north_m, heading_degrees)
+            direction = _compass_direction(east_m, north_m)
+
+        if on_map:
+            away = f"{state['distance_m']:.0f} m away"
+
+            if direction is not None:
+                away += f" to the {direction}"
+
+            lines.append(("info", f"Nearest thermal is {away}."))
+        else:
+            lines.append(("info", "No thermal nearby."))
+
         return lines
 
     if state["in_core"] and lift >= threshold:
@@ -419,6 +469,34 @@ def _thermal_lines(state, settings, dev_mode):
             )
 
     return lines
+
+
+def _wave_visible_threshold_mps(settings):
+    """Smallest wave value the normal heat map draws, in m/s.
+
+    Mirrors the heat map's own cutoff (ui.LIFT_HEAT_MIN_FRACTION of the
+    thermal-strength reference, the same 0.04 as VISIBLE_LIFT_FRACTION):
+    below this a wave zone colours no cell, so the explainer must not
+    describe it. Developer mode draws zone outlines at any strength, so
+    it has no threshold.
+    """
+    return VISIBLE_LIFT_FRACTION * max(
+        0.5, settings.thermal_strength_mps
+    )
+
+
+def _wave_zone_peak_visible(zone, settings, altitude_factor, dev_mode):
+    """Whether a band's heat peak (containment 1 in its core) is drawn."""
+    if dev_mode:
+        return True
+
+    peak_mps = abs(
+        settings.wave_strength_mps
+        * zone.get("strength", 0.0)
+        * altitude_factor
+    )
+
+    return peak_mps >= _wave_visible_threshold_mps(settings)
 
 
 def explain_waves(
@@ -451,9 +529,16 @@ def explain_waves(
             )
         ]
 
-    if kind == "Lift":
+    # In the normal (non-dev) map the wave is the heat field, which draws
+    # nothing below its display fraction. A zone the force backend barely
+    # touches at its edge must not be described as visible lift/sink.
+    wave_visible = dev_mode or abs(strength) >= _wave_visible_threshold_mps(
+        settings
+    )
+
+    if kind == "Lift" and wave_visible:
         lines.append(("ok", f"In wave lift ({strength:+.1f} m/s)."))
-    elif kind == "Sink":
+    elif kind == "Sink" and wave_visible:
         lines.append(("bad", f"In wave sink ({strength:+.1f} m/s)."))
     elif kind == "Rotor" or rotor_active:
         lines.append(_rotor_position(settings))
@@ -520,10 +605,18 @@ def _rotor_height_factor(aircraft_state, settings):
 
 
 def _wave_zone_at_glider(wave_map, settings, aircraft_state, dev_mode):
-    """The strongest drawn wave zone containing the glider, or None."""
+    """The strongest drawn wave zone containing the glider, or None.
+
+    In non-dev mode "drawn" means strong enough to colour the heat map
+    cell at the glider; a zone merely touching the glider at its fading
+    edge is not described.
+    """
     altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
     bands = list(getattr(wave_map, "wave_bands", ()) or ())
     rotors = list(getattr(wave_map, "rotor_zones", ()) or ())
+    threshold_mps = (
+        0.0 if dev_mode else _wave_visible_threshold_mps(settings)
+    )
     best = None
 
     for band in bands:
@@ -541,7 +634,7 @@ def _wave_zone_at_glider(wave_map, settings, aircraft_state, dev_mode):
             * altitude_factor
         )
 
-        if abs(value) <= 0.0:
+        if abs(value) <= 0.0 or abs(value) < threshold_mps:
             continue
 
         if best is None or abs(value) > abs(best["strength"]):
@@ -576,6 +669,9 @@ def _wave_zone_at_glider(wave_map, settings, aircraft_state, dev_mode):
         )
 
         if abs(value) <= 0.0 and not dev_mode:
+            continue
+
+        if not dev_mode and abs(value) < threshold_mps:
             continue
 
         if best is None or abs(value) > abs(best["strength"]):
@@ -647,10 +743,18 @@ def _wave_zone_distance(zone):
 
 def _nearest_wave_zone(wave_map, settings, dev_mode):
     best = None
+    altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
     bands = list(getattr(wave_map, "wave_bands", ()) or ())
     rotors = list(getattr(wave_map, "rotor_zones", ()) or ())
 
     for band in bands:
+        # In non-dev mode a band too weak to colour any heat cell is not
+        # a wave the glider can see, however close its geometry is.
+        if not _wave_zone_peak_visible(
+            band, settings, altitude_factor, dev_mode
+        ):
+            continue
+
         distance_m = _wave_zone_distance(band)
         label = (
             "wave lift"
@@ -663,6 +767,10 @@ def _nearest_wave_zone(wave_map, settings, dev_mode):
                 "distance_m": distance_m,
                 "label": label,
                 "kind": band.get("kind"),
+                "direction": _compass_direction(
+                    band.get("center_relative_east_m", 0.0),
+                    band.get("center_relative_north_m", 0.0),
+                ),
             }
 
     if settings.wave_rotor_enabled or dev_mode:
@@ -674,6 +782,10 @@ def _nearest_wave_zone(wave_map, settings, dev_mode):
                     "distance_m": distance_m,
                     "label": "rotor",
                     "kind": "Rotor",
+                    "direction": _compass_direction(
+                        zone.get("center_relative_east_m", 0.0),
+                        zone.get("center_relative_north_m", 0.0),
+                    ),
                 }
 
     return best
@@ -682,15 +794,25 @@ def _nearest_wave_zone(wave_map, settings, dev_mode):
 def _wave_outside_or_between(wave_map, settings, dev_mode):
     nearest = _nearest_wave_zone(wave_map, settings, dev_mode)
 
-    if nearest is None:
-        return ("info", "No wave zone reaches you.")
+    if nearest is None or nearest["distance_m"] > VISIBLE_RANGE_M:
+        # No visible zone within map range (too weak to colour the heat
+        # map, only disabled rotors, or beyond the map range): plainly,
+        # there is no wave nearby to describe.
+        return ("info", "No wave nearby.")
 
     spacing_m = max(
         1.0,
         getattr(wave_map, "band_spacing_m", WAVE_BAND_SPACING_MIN_M),
     )
+    altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
     bands = list(getattr(wave_map, "wave_bands", ()) or ())
-    kinds = {band.get("kind") for band in bands}
+    kinds = {
+        band.get("kind")
+        for band in bands
+        if _wave_zone_peak_visible(
+            band, settings, altitude_factor, dev_mode
+        )
+    }
 
     if (
         nearest["distance_m"] <= spacing_m * WAVE_BETWEEN_ZONE_FRACTION
@@ -701,7 +823,7 @@ def _wave_outside_or_between(wave_map, settings, dev_mode):
     return (
         "info",
         f"No wave here: nearest {nearest['label']} is "
-        f"{nearest['distance_m']:.0f} m away.",
+        f"{nearest['distance_m']:.0f} m away to the {nearest['direction']}.",
     )
 
 

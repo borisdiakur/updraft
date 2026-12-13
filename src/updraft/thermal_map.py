@@ -74,7 +74,6 @@ from .constants import (
     THERMAL_LIFECYCLE_GROW_SECONDS,
     THERMAL_LIFECYCLE_MATURE_SECONDS,
     THERMAL_MAX_HEIGHT_AGL_M,
-    THERMAL_MAX_PRECIPITATION_RATE,
     THERMAL_MICROCLIMATE_COARSE_SCALE_M,
     THERMAL_MICROCLIMATE_COARSE_WEIGHT,
     THERMAL_MICROCLIMATE_FINE_SCALE_M,
@@ -339,14 +338,20 @@ class ThermalMap:
 
         Idempotent: a candidate already fading keeps its current factor,
         so the fade clock is never restarted by repeated marks.
-        Re-selection builds a fresh candidate dict, which cancels a fade
-        that has not finished yet.
+        Re-selection carries the current factor over and resumes fading
+        in (see `_carry_over_fade`).
         """
         candidate["fading"] = True
         candidate.setdefault("fade_factor", 1.0)
 
     def _advance_candidate_fades(self, elapsed_seconds):
-        """Run every fading candidate's fade clock; drop it at zero."""
+        """Run every candidate's fade clock, in or out.
+
+        New candidates spawn at fade_factor 0 and ramp up over
+        THERMAL_CANDIDATE_FADE_SECONDS; fading candidates ramp down at
+        the same rate and are dropped at zero. Symmetric, so a thermal
+        neither pops in nor pops out.
+        """
         step = max(0.0, elapsed_seconds) / max(
             0.001, THERMAL_CANDIDATE_FADE_SECONDS
         )
@@ -360,10 +365,35 @@ class ThermalMap:
 
                 if candidate["fade_factor"] <= 0.0:
                     continue
+            elif candidate.get("fade_factor", 1.0) < 1.0:
+                candidate["fade_factor"] = min(
+                    1.0, candidate.get("fade_factor", 1.0) + step
+                )
 
             retained.append(candidate)
 
         self.candidates = retained
+
+    def _carry_over_fade(self, selected):
+        """Keep a reselected candidate's fade level across a rebuild.
+
+        Selection creates fresh candidate dicts (constructor fade 0);
+        without this every cloud re-derive would restart every thermal's
+        fade-in, and a fading thermal that gets reselected would pop
+        back to full strength. A reselected candidate resumes fading in
+        from whatever level it had reached. Keys with no predecessor
+        keep the constructor's spawn factor of 0.
+        """
+        previous = {candidate["key"]: candidate for candidate in self.candidates}
+
+        for candidate in selected:
+            old = previous.get(candidate["key"])
+
+            if old is not None:
+                candidate["fade_factor"] = old.get("fade_factor", 1.0)
+                candidate["fading"] = False
+
+        return selected
 
     def _retain_fading_candidates(
         self, selected, aircraft_east, aircraft_north
@@ -680,7 +710,9 @@ class ThermalMap:
             )
 
         self.candidates = self._retain_fading_candidates(
-            selected, aircraft_east, aircraft_north
+            self._carry_over_fade(selected),
+            aircraft_east,
+            aircraft_north,
         )
 
     def _refresh_terrain_candidates(self, weather, settings, cloud_radar):
@@ -982,7 +1014,9 @@ class ThermalMap:
             selected.append(core)
 
         self.candidates = self._retain_fading_candidates(
-            selected, aircraft_east, aircraft_north
+            self._carry_over_fade(selected),
+            aircraft_east,
+            aircraft_north,
         )
 
     def _placement_point(
@@ -1657,7 +1691,7 @@ class ThermalMap:
             "drift_distance_m": 0.0,
             "thermal_height_agl_m": None,
             "status": "Eligible",
-            "fade_factor": 1.0,
+            "fade_factor": 0.0,
             "fading": False,
             "lifecycle_phase": phase,
             "lifecycle_factor": factor,
@@ -1774,7 +1808,7 @@ class ThermalMap:
             "drift_distance_m": 0.0,
             "thermal_height_agl_m": None,
             "status": "Eligible",
-            "fade_factor": 1.0,
+            "fade_factor": 0.0,
             "fading": False,
             "lifecycle_phase": phase,
             "lifecycle_factor": factor,
@@ -2124,7 +2158,7 @@ class ThermalMap:
             return "Rejected: sun below thermal threshold"
         if (
             weather.precipitation_on_aircraft_ratio
-            > THERMAL_MAX_PRECIPITATION_RATE
+            > CLOUD_THERMAL_MAX_PRECIPITATION
         ):
             return "Rejected: precipitation"
 

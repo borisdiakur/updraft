@@ -339,21 +339,28 @@ class TestWaveMap(unittest.TestCase):
         self.assertFalse(wmap.environment_eligible)
 
     def test_gate_close_confirms_by_reason_not_message_values(self):
-        # The precipitation value in the message changes every sample;
-        # keying confirmation on the full text would reset the timer
-        # forever and the gate would never close.
+        # Precipitation never closes the wave gate at any rate: lee
+        # waves coexist with rain and snow.
         wmap = WaveMap()
         wmap._assess_environment(make_wave_weather())
         self.assertTrue(wmap.environment_eligible)
 
-        for rate in (0.06, 0.07, 0.08, 0.09, 0.10, 0.11):
+        self._assess_sustained(
+            wmap, make_wave_weather(precipitation_rate_alt=0.90)
+        )
+        self.assertTrue(wmap.environment_eligible)
+
+        # Confirmation is keyed on the reason category: the convective
+        # climb value in the message changes every sample, and keying
+        # on the full text would reset the timer forever.
+        for climb in (2.6, 2.8, 3.0, 3.2, 3.4, 3.6, 3.8, 4.0):
             wmap._assess_environment(
-                make_wave_weather(precipitation_rate_alt=rate),
+                make_wave_weather(thermal_climb_mps=climb),
                 elapsed_seconds=1.0,
             )
 
         self.assertFalse(wmap.environment_eligible)
-        self.assertIn("precipitation", wmap.environment_message)
+        self.assertIn("convective climb", wmap.environment_message)
 
     def test_collecting_history_is_held_through_the_refill(self):
         # A restarted wind window (weather step, new ridge reference)

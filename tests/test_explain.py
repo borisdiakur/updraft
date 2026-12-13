@@ -125,6 +125,38 @@ class TestExplainThermals(unittest.TestCase):
         self.assertFalse(any("full strength" in text for text in texts))
         self.assertIn("Near the top", lines[0][1])
 
+    def test_nearest_visible_thermal_gives_distance_and_direction(self):
+        lines = thermals(
+            [
+                thermal(
+                    distance_m=1200.0,
+                    relative_east_m=850.0,
+                    relative_north_m=850.0,
+                )
+            ]
+        )
+        self.assertIn(
+            "Nearest thermal is 1200 m away to the NE.", lines[0][1]
+        )
+
+    def test_distant_thermal_is_not_described(self):
+        distant = thermal(
+            distance_m=9000.0,
+            relative_east_m=9000.0,
+            relative_north_m=0.0,
+        )
+        lines = thermals([distant])
+        texts = [text for _, text in lines]
+        self.assertIn("No thermal nearby.", texts)
+        self.assertFalse(any("Nearest thermal" in text for text in texts))
+
+        settings = Settings()
+        settings.dev_mode = True
+        lines = thermals([distant], settings=settings)
+        self.assertFalse(
+            any("Nearest thermal" in text for _, text in lines)
+        )
+
     def test_no_drawn_thermal_is_not_reported_as_lift(self):
         lines = thermals([thermal(environment_factor=0.01)])
         texts = [text for _, text in lines]
@@ -198,14 +230,16 @@ class TestExplainWaves(unittest.TestCase):
         lines = waves(
             [self.source()],
             eligible=False,
-            message="precipitation 0.5; wave gate closed",
+            message="convective climb 3.0 m/s; wave gate closed",
             wave_bands=[band("Lift")],
         )
         self.assertEqual(lines[0][0], "warn")
         self.assertIn("gate is closed", lines[0][1])
         self.assertNotIn("No wave", lines[0][1])
 
-    def test_outside_the_drawn_wave_is_not_between_zones(self):
+    def test_distant_wave_is_not_described_in_normal_mode(self):
+        # Bands kilometres beyond the map range are not visible, so no
+        # nearest-zone distance is stated for them.
         lines = waves(
             [self.source()],
             wave_bands=[
@@ -213,8 +247,20 @@ class TestExplainWaves(unittest.TestCase):
                 band("Sink", center_east_m=12500.0),
             ],
         )
-        self.assertIn("No wave here", lines[0][1])
+        self.assertIn("No wave nearby.", lines[0][1])
         self.assertNotIn("between", lines[0][1])
+        self.assertNotIn("away", lines[0][1])
+
+    def test_nearest_visible_wave_gives_distance_and_direction(self):
+        lines = waves(
+            [self.source()],
+            wave_bands=[
+                band("Lift", center_east_m=2000.0, center_north_m=2000.0)
+            ],
+        )
+        self.assertIn(
+            "nearest wave lift is 900 m away to the NE.", lines[0][1]
+        )
 
     def test_gap_between_drawn_bands_is_between_zones(self):
         lines = waves(
@@ -223,6 +269,51 @@ class TestExplainWaves(unittest.TestCase):
                 band("Lift", center_east_m=-1250.0),
                 band("Sink", center_east_m=1250.0),
             ],
+        )
+        self.assertIn("between", lines[0][1])
+
+    def test_invisible_wave_is_not_described_in_normal_mode(self):
+        # Peak heat value 4.0 * 0.05 * 0.2 = 0.04 m/s is below the heat
+        # map's display cutoff (0.04 * thermal strength 2.0 = 0.08 m/s):
+        # nothing is drawn, so nothing may be explained as visible.
+        lines = waves(
+            [self.source()],
+            wave_bands=[
+                band("Lift", center_east_m=-1250.0, strength=0.05),
+                band("Sink", center_east_m=1250.0, strength=0.05),
+            ],
+            altitude_factor=0.2,
+        )
+        texts = [text for _, text in lines]
+        self.assertNotIn("between", texts[0])
+        self.assertIn("No wave nearby.", texts)
+
+        backend = types.SimpleNamespace(
+            wave_active_zone_kind="Lift",
+            wave_active_strength_mps=0.03,
+            rotor_active=False,
+        )
+        lines = waves(
+            [self.source()],
+            wave_bands=[band("Lift", strength=0.05)],
+            altitude_factor=0.2,
+            force_backend=backend,
+        )
+        self.assertNotIn("In wave lift", [text for _, text in lines][0])
+
+    def test_dev_mode_describes_the_dim_wave_outline(self):
+        # Developer mode draws the outlines at any strength, so the
+        # between-zones explanation is describing something visible.
+        settings = Settings()
+        settings.dev_mode = True
+        lines = waves(
+            [self.source()],
+            wave_bands=[
+                band("Lift", center_east_m=-1250.0, strength=0.05),
+                band("Sink", center_east_m=1250.0, strength=0.05),
+            ],
+            altitude_factor=0.2,
+            settings=settings,
         )
         self.assertIn("between", lines[0][1])
 

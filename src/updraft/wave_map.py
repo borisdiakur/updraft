@@ -1533,9 +1533,9 @@ class WaveMap:
 
         if self.environment_eligible and confirm_seconds > 0.0:
             # Confirmation is keyed on the reason category, not the
-            # message text: spread and precipitation values change from
-            # sample to sample, so keying on the full message would
-            # reset the timer every tick and never close the gate.
+            # message text: spread and climb values change from sample
+            # to sample, so keying on the full message would reset the
+            # timer every tick and never close the gate.
             if self.environment_close_reason == reason:
                 self.environment_close_seconds += max(0.0, elapsed_seconds)
             else:
@@ -1570,17 +1570,10 @@ class WaveMap:
         if not weather.available:
             return False, "weather unavailable", "weather_unavailable"
 
-        if weather.precipitation_rate_alt > WAVE_MAX_PRECIPITATION_RATE:
-            return (
-                False,
-                f"precipitation {weather.precipitation_rate_alt:.2f}; "
-                "wave gate closed",
-                "precipitation",
-            )
-
-        # "precipitation on aircraft" is a visual effect and can stay
-        # nonzero after leaving cloud, so it is not a hard wave gate. The
-        # weather precipitation rate above is the real check.
+        # Precipitation does not close the wave gate: lee waves coexist
+        # with rain or snow, and precipitating storms over a range are a
+        # classic wave setup. The cumulonimbus and convective-climb
+        # checks below still gate genuinely stormy air.
 
         if any(
             cloud["type"] == "Cumulonimbus"

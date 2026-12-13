@@ -139,7 +139,9 @@ class TestThermalDatarefs(unittest.TestCase):
         self.assertEqual(self.read("ground_msl_m")[0], candidate["terrain_elevation_msl_m"])
         self.assertAlmostEqual(
             self.read("strength")[0],
-            candidate["lifecycle_factor"] * candidate["environment_factor"],
+            candidate["lifecycle_factor"]
+            * candidate["environment_factor"]
+            * candidate["fade_factor"],
         )
         self.assertEqual(
             self.read("top_agl_m")[0],

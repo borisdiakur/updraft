@@ -47,7 +47,6 @@ PLUGIN_NAME = "Updraft"
 PLUGIN_SIGNATURE = "de.borisdiakur.updraft"
 PLUGIN_DESCRIPTION = "Thermal and mountain lee-wave soaring assistance for X-Plane 12"
 
-THERMAL_MAX_PRECIPITATION_RATE = 0.05
 THERMAL_OVERCAST_COVERAGE_PERCENT = 70.0
 THERMAL_MIN_SUN_ELEVATION_DEGREES = 5.0
 # Surface heating grows with sun height and with the ground temperature.
@@ -153,6 +152,12 @@ CLOUD_THERMAL_MAX_COVER = 0.97
 CLOUD_THERMAL_MIN_BASE_AGL_M = 250.0
 CLOUD_THERMAL_MIN_DEPTH_M = 80.0
 CLOUD_THERMAL_MAX_DEPTH_M = 5000.0
+# The one precipitation threshold for the thermal gates: radar cell
+# ratio (cloud thermals) and precipitation-on-aircraft ratio (thermal
+# gate) both compare against this. (The wave gate has no precipitation
+# check at all: lee waves coexist with rain and snow.) A separate 0.05
+# threshold on the on-aircraft ratio falsely reported rain in skies the
+# radar correctly judged dry.
 CLOUD_THERMAL_MAX_PRECIPITATION = 0.35
 # Surface heating lifts air to about 125 m per degree of temperature
 # minus dewpoint; cloud far above that, or above a few km, is not fed
@@ -288,7 +293,6 @@ WAVE_PRIMARY_DECAY_FACTOR = 0.72
 # inside the force range the settings were tuned for.
 WAVE_REINFORCED_STRENGTH_MAX = 1.0
 WAVE_MAX_CONVECTIVE_CLIMB_MPS = 2.5
-WAVE_MAX_PRECIPITATION_RATE = 0.05
 # Low-level wave envelope: this share near the ground (where X-Plane's
 # own ridge lift also acts), then a smoothstep ramp from
 # WAVE_ALTITUDE_MINIMUM_AGL_M to full strength. The floor is applied with
