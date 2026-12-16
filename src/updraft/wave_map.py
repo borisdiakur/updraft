@@ -54,6 +54,14 @@ class WaveMap:
         self.blocked_source_count = 0
         self.band_spacing_m = WAVE_BAND_SPACING_MIN_M
         self._smoothed_band_spacing_m = None
+        self._smoothed_geometry_wind_degrees = None
+        # Previous tick's emitted zones and the ghosts of vanished
+        # ones, for the zone smoothing in `_smooth_zones`.
+        self._previous_bands = []
+        self._previous_rotors = []
+        self._ghost_bands = []
+        self._ghost_rotors = []
+        self._geometry_built = False
 
     def update(
         self,
@@ -1064,16 +1072,20 @@ class WaveMap:
             min(1.0, relief_factor * span_factor),
         )
 
-    def _wind_strength_factor(self, across_mps):
+    def _wind_strength_factor(
+        self, across_mps, minimum_mps=WAVE_MIN_CROSSWIND_MPS
+    ):
         """Share of full strength from the across-ridge wind component.
 
         Zero at the minimum crosswind and one at the strong value, with
         no floor: a just-eligible wind makes a just-visible wave instead
-        of jumping straight to half strength at the gate.
+        of jumping straight to half strength at the gate. ``minimum_mps``
+        is the hysteresis-aware floor (the drop threshold while a source
+        is already eligible; see `_set_source_eligibility`).
         """
-        fraction = (across_mps - WAVE_MIN_CROSSWIND_MPS) / max(
+        fraction = (across_mps - minimum_mps) / max(
             1.0,
-            WAVE_STRONG_CROSSWIND_MPS - WAVE_MIN_CROSSWIND_MPS,
+            WAVE_STRONG_CROSSWIND_MPS - minimum_mps,
         )
 
         return max(0.0, min(1.0, fraction))
@@ -1108,8 +1120,18 @@ class WaveMap:
             if candidate is not None:
                 self._confirm_source(source, candidate, elapsed_seconds)
                 matched.add(id(candidate))
-            else:
+            elif (
+                source.get("state") != "active"
+                or self._source_observable(source)
+            ):
                 self._miss_source(source, elapsed_seconds)
+            # else: an established source whose crest is outside the
+            # scanned window cannot be detected right now (e.g. far
+            # upwind while the glider rides its far bands). That is
+            # not a miss — coast at the last confirmed state instead
+            # of fading a wave the pilot may be flying into. Pose,
+            # strength and eligibility keep updating from wind alone;
+            # retention distance still expires it eventually.
 
         for candidate in candidates:
             if id(candidate) in matched:
@@ -1137,6 +1159,44 @@ class WaveMap:
             matched.add(id(candidate))
 
         self.regional_sources = active + fading
+
+    def _source_observable(self, source):
+        """Whether the current scan window covers this source's crest.
+
+        Detection candidates only come from the scanned window, so a
+        source outside it misses by construction, not by evidence.
+        The crest's centre and both segment ends count (a long ridge
+        can reach into the window while its centre is outside it),
+        with a small margin. Without bounds (unit tests, startup)
+        everything counts as observable, the previous behaviour.
+        """
+        if self.regional_bounds is None:
+            return True
+
+        min_x, max_x, min_y, max_y = self.regional_bounds
+        margin_m = WAVE_SOURCE_OBSERVABLE_MARGIN_M
+        east_low = min_x * WAVE_REGIONAL_SPACING_M - margin_m
+        east_high = max_x * WAVE_REGIONAL_SPACING_M + margin_m
+        north_low = min_y * WAVE_REGIONAL_SPACING_M - margin_m
+        north_high = max_y * WAVE_REGIONAL_SPACING_M + margin_m
+        along_east, along_north = self._vector(
+            source["bearing_degrees"],
+            1.0,
+        )
+        half_length_m = source.get("half_length_m", 0.0)
+
+        for scale in (-1.0, 0.0, 1.0):
+            east_m = source["east_m"] + scale * half_length_m * along_east
+            north_m = (
+                source["north_m"] + scale * half_length_m * along_north
+            )
+
+            if east_low <= east_m <= east_high and (
+                north_low <= north_m <= north_high
+            ):
+                return True
+
+        return False
 
     def _revivable_source(self, candidate, fading):
         """Nearest fading source whose footprint the candidate overlaps.
@@ -1224,7 +1284,10 @@ class WaveMap:
                 self._source_footprints_overlap(source, keeper)
                 for keeper in kept
             ):
-                self._begin_fade(source, revivable=False)
+                # Revivable: if the keeper later dies, this source can
+                # resume from its faded state instead of the ridge
+                # having to re-promote from candidate.
+                self._begin_fade(source)
             else:
                 kept.append(source)
 
@@ -1375,21 +1438,23 @@ class WaveMap:
         detected centroid slides along a long ridge as the scanned
         region moves with the glider, so centroid distance alone made a
         ridge look like a different ridge and dropped the source.
+
+        Bearing agreement is preferred but not required: the bearing
+        estimate jumps when a wind veer re-partitions the crest lines
+        or the scan window clips a different segment of the same
+        ridge, and a cross/along match on the same crest line is
+        stronger evidence of identity than the bearing estimate.
+        Falling back to it keeps an established source matched (and
+        its pose smoothing then walks the bearing over) instead of
+        letting it miss detections it should have matched.
         """
         nearest = None
         nearest_cross_m = float("inf")
+        fallback = None
+        fallback_cross_m = float("inf")
 
         for candidate in candidates:
             if id(candidate) in matched:
-                continue
-
-            if (
-                self._axis_difference(
-                    source["bearing_degrees"],
-                    candidate["bearing_degrees"],
-                )
-                > WAVE_SOURCE_FOOTPRINT_AXIS_DIFFERENCE_DEGREES
-            ):
                 continue
 
             east, north = self._relative(
@@ -1409,15 +1474,28 @@ class WaveMap:
             along_m = abs((east * along_east) + (north * along_north))
             cross_m = abs((east * cross_east) + (north * cross_north))
 
-            if (
+            if not (
                 cross_m < WAVE_SOURCE_CROSS_CREST_MATCH_M
                 and along_m < WAVE_SOURCE_ALONG_CREST_MATCH_M
+            ):
+                continue
+
+            if cross_m < fallback_cross_m:
+                fallback = candidate
+                fallback_cross_m = cross_m
+
+            if (
+                self._axis_difference(
+                    source["bearing_degrees"],
+                    candidate["bearing_degrees"],
+                )
+                <= WAVE_SOURCE_FOOTPRINT_AXIS_DIFFERENCE_DEGREES
                 and cross_m < nearest_cross_m
             ):
                 nearest = candidate
                 nearest_cross_m = cross_m
 
-        return nearest
+        return nearest if nearest is not None else fallback
 
     def _source_footprints_overlap(self, candidate, source):
         bearing = source["bearing_degrees"]
@@ -1804,6 +1882,13 @@ class WaveMap:
             self._set_source_eligibility(source)
 
     def _set_source_eligibility(self, source):
+        # Hysteresis: an already-eligible source keeps eligibility
+        # down to the drop thresholds, so wind samples oscillating
+        # around the establishing thresholds cannot flap the source
+        # (and the explainer's reason) every few seconds. The factor
+        # is continuous at both crossings (zero at the floor either
+        # way), so strength itself does not jump.
+        was_eligible = bool(source.get("wind_eligible", False))
         source["strength"] = 0.0
         source["display_strength"] = 0.0
 
@@ -1825,7 +1910,13 @@ class WaveMap:
         )
         source["crosswind_angle_degrees"] = crosswind_angle
 
-        if crosswind_angle < WAVE_MIN_CROSSWIND_ANGLE_DEGREES:
+        minimum_angle_degrees = (
+            WAVE_MIN_CROSSWIND_ANGLE_DROP_DEGREES
+            if was_eligible
+            else WAVE_MIN_CROSSWIND_ANGLE_DEGREES
+        )
+
+        if crosswind_angle < minimum_angle_degrees:
             source["wind_eligible"] = False
             source["eligibility_message"] = (
                 f"crosswind {crosswind_angle:.0f} deg; needs "
@@ -1839,8 +1930,13 @@ class WaveMap:
         across_mps = self.wind_speed_mps * math.sin(
             math.radians(crosswind_angle)
         )
+        minimum_mps = (
+            WAVE_MIN_CROSSWIND_MPS_DROP
+            if was_eligible
+            else WAVE_MIN_CROSSWIND_MPS
+        )
 
-        if across_mps < WAVE_MIN_CROSSWIND_MPS:
+        if across_mps < minimum_mps:
             source["wind_eligible"] = False
             source["eligibility_message"] = (
                 f"cross-ridge wind {across_mps:.1f} m/s; needs "
@@ -1853,7 +1949,7 @@ class WaveMap:
             max(
                 0.0,
                 source["terrain_strength"]
-                * self._wind_strength_factor(across_mps),
+                * self._wind_strength_factor(across_mps, minimum_mps),
             ),
         )
         source["strength"] = strength
@@ -1877,10 +1973,19 @@ class WaveMap:
                 target = source["strength"]
             elif source.get("state") == "active":
                 source["ineligible_seconds"] += elapsed_seconds
-                if (
-                    source["ineligible_seconds"]
-                    < WAVE_SOURCE_INELIGIBLE_GRACE_SECONDS
-                ):
+                # Established sources hold longer through ineligible
+                # stretches (scaled by how strongly they are currently
+                # rendering), unless the environment gate itself is
+                # closed — storms/unsteady wind keep the base grace.
+                grace_seconds = WAVE_SOURCE_INELIGIBLE_GRACE_SECONDS
+
+                if self.environment_eligible:
+                    grace_seconds += (
+                        WAVE_SOURCE_INELIGIBLE_ESTABLISHED_GRACE_SECONDS
+                        * source.get("render_strength", 0.0)
+                    )
+
+                if source["ineligible_seconds"] < grace_seconds:
                     target = source["render_strength"]
 
             if source.get("removing", False):
@@ -1948,10 +2053,20 @@ class WaveMap:
 
             # A single newly scanned cell on the path to the first band
             # used to delete the whole wave in one tick, bypassing every
-            # fade. Blocking now has to persist before it suppresses
-            # geometry; until then the unblocked geometry is kept, so a
-            # scan that slides a cell in and out cannot flicker the lift.
+            # fade. First-band blocking therefore has to persist before
+            # it suppresses geometry; until then the unblocked geometry
+            # is kept, so a scan that slides a cell in and out cannot
+            # flicker the lift. An established source (rendering at a
+            # substantial share) gets the longer confirm: its blocking
+            # cell may only have been probed late, while the pilot was
+            # already flying into this wave.
+            # Bands beyond a blocker are cut from the rebuilt geometry
+            # at once (the wave cannot cross that terrain) but fade out
+            # in place as ghosts (see `_smooth_zones`); bands *before*
+            # the blocker are valid wave and are not faded for a
+            # far-downwind blocker.
             first_blocked = self._first_band_blocked(source_geometry)
+            blocked_m = self._blocked_downwind_m(source_geometry)
 
             if first_blocked:
                 source["blocked_seconds"] = (
@@ -1961,22 +2076,21 @@ class WaveMap:
             else:
                 source["blocked_seconds"] = 0.0
 
-            # Only first-band blocking is confirmed this way. A blocker
-            # further downwind still truncates the chain immediately, as
-            # before; the timer only bridges a cell appearing while the
-            # scan window slides.
+            confirm_seconds = (
+                WAVE_BLOCKING_CONFIRM_SECONDS_ESTABLISHED
+                if source.get("render_strength", 0.0) >= 0.3
+                else WAVE_BLOCKING_CONFIRM_SECONDS
+            )
+
             if first_blocked and (
-                source.get("blocked_seconds", 0.0)
-                < WAVE_BLOCKING_CONFIRM_SECONDS
+                source["blocked_seconds"] < confirm_seconds
             ):
                 effective_geometry = dict(source_geometry)
                 effective_geometry["blockers"] = ()
                 effective_geometry["blocked_downwind_m"] = float("inf")
             else:
                 effective_geometry = source_geometry
-                effective_geometry["blocked_downwind_m"] = (
-                    self._blocked_downwind_m(effective_geometry)
-                )
+                effective_geometry["blocked_downwind_m"] = blocked_m
 
             # Lenticular clouds are placed from the source, not from the
             # emitted bands, so they need the same cutoff: a train that
@@ -2008,6 +2122,36 @@ class WaveMap:
 
             self._append_rotor_zone(effective_geometry)
 
+        # Ease the freshly built zones toward this tick's targets
+        # from last tick's emitted zones (see `_smooth_zones`): discrete
+        # switches in the rebuilt geometry glide instead of teleporting.
+        snap_zones = not self._geometry_built
+        self._geometry_built = True
+        self.wave_bands, self._ghost_bands = self._smooth_zones(
+            self.wave_bands,
+            self._previous_bands,
+            self._ghost_bands,
+            elapsed_seconds,
+            snap_zones,
+        )
+        self.rotor_zones, self._ghost_rotors = self._smooth_zones(
+            self.rotor_zones,
+            self._previous_rotors,
+            self._ghost_rotors,
+            elapsed_seconds,
+            snap_zones,
+        )
+        self._previous_bands = [
+            dict(band)
+            for band in self.wave_bands
+            if not band.get("_ghost")
+        ]
+        self._previous_rotors = [
+            dict(zone)
+            for zone in self.rotor_zones
+            if not zone.get("_ghost")
+        ]
+
         for zone in self.wave_bands:
             self._set_relative_center(zone)
 
@@ -2018,6 +2162,271 @@ class WaveMap:
             (band["strength"] for band in self.wave_bands),
             default=0.0,
         )
+
+    def _smooth_zones(self, zones, previous, ghosts, elapsed_seconds, snap):
+        """Ease rebuilt zones from last tick's emitted zones.
+
+        Zones are matched to the previous tick's by kind and nearest
+        centre (greedy, so true matches at ~0 distance claim first);
+        centre, bearing, lengths and crest shape ease toward the new
+        targets, so a merge winner flipping between two trains, a
+        blocker appearing, or a ridge re-detection handing over new
+        geometry glides over WAVE_BAND_TRANSITION_SECONDS instead of
+        teleporting in one tick. Strength eases the same way (the
+        render/blocked fades smooth most of it already; this closes
+        reinforcement toggles), through a fade-in scale: zones with
+        no predecessor grow in quickly over
+        WAVE_BAND_FADE_IN_SECONDS, while predecessors with no
+        successor fade out slowly in place as ghosts over
+        WAVE_BAND_FADE_SECONDS (appended after merging, so they
+        never corrupt the merged bands) — appearance is deliberately
+        quicker than disappearance. The first build snaps, like
+        spacing and the geometry wind.
+        """
+        elapsed_seconds = max(0.0, float(elapsed_seconds))
+
+        active_ghosts = []
+
+        for ghost in ghosts:
+            ghost["_ghost_age_seconds"] += elapsed_seconds
+            remaining = (
+                1.0
+                - ghost["_ghost_age_seconds"]
+                / ghost.get(
+                    "_ghost_duration_seconds", WAVE_BAND_FADE_SECONDS
+                )
+            )
+
+            if remaining <= 0.0:
+                continue
+
+            ghost["strength"] = (
+                ghost["_ghost_initial_strength"] * remaining
+            )
+            active_ghosts.append(ghost)
+
+        if snap:
+            for zone in zones:
+                zone["_fade_in_scale"] = 1.0
+
+            return zones + active_ghosts, active_ghosts
+
+        alpha = self._transition_alpha(
+            elapsed_seconds,
+            WAVE_BAND_TRANSITION_SECONDS,
+        )
+        pairs = []
+
+        for zone_index, zone in enumerate(zones):
+            for previous_index, previous_zone in enumerate(previous):
+                if zone.get("kind") != previous_zone.get("kind"):
+                    continue
+
+                if (
+                    self._axis_difference(
+                        zone["bearing_degrees"],
+                        previous_zone["bearing_degrees"],
+                    )
+                    > 45.0
+                ):
+                    continue
+
+                distance_m = math.hypot(
+                    zone["center_east_m"]
+                    - previous_zone["center_east_m"],
+                    zone["center_north_m"]
+                    - previous_zone["center_north_m"],
+                )
+
+                if distance_m <= WAVE_BAND_MATCH_DISTANCE_M:
+                    pairs.append((distance_m, zone_index, previous_index))
+
+        pairs.sort()
+        used_zones = set()
+        used_previous = set()
+        matches = {}
+
+        for _distance_m, zone_index, previous_index in pairs:
+            if zone_index in used_zones or previous_index in used_previous:
+                continue
+
+            used_zones.add(zone_index)
+            used_previous.add(previous_index)
+            matches[zone_index] = previous_index
+
+        fade_step = elapsed_seconds / WAVE_BAND_FADE_IN_SECONDS
+
+        for zone_index, zone in enumerate(zones):
+            previous_index = matches.get(zone_index)
+
+            if previous_index is None:
+                scale = min(1.0, fade_step)
+                zone["_fade_in_scale"] = scale
+                zone["strength"] *= scale
+                continue
+
+            previous_zone = previous[previous_index]
+            zone["center_east_m"] = previous_zone["center_east_m"] + (
+                zone["center_east_m"] - previous_zone["center_east_m"]
+            ) * alpha
+            zone["center_north_m"] = previous_zone["center_north_m"] + (
+                zone["center_north_m"] - previous_zone["center_north_m"]
+            ) * alpha
+
+            turn = (
+                (
+                    zone["bearing_degrees"]
+                    - previous_zone["bearing_degrees"]
+                    + 180.0
+                )
+                % 360.0
+            ) - 180.0
+            zone["bearing_degrees"] = (
+                previous_zone["bearing_degrees"] + turn * alpha
+            ) % 360.0
+
+            for key in ("half_length_m", "half_width_m"):
+                if key in zone and key in previous_zone:
+                    zone[key] = previous_zone[key] + (
+                        zone[key] - previous_zone[key]
+                    ) * alpha
+
+            if "wind_east" in zone and "wind_east" in previous_zone:
+                zone["wind_east"] = previous_zone["wind_east"] + (
+                    zone["wind_east"] - previous_zone["wind_east"]
+                ) * alpha
+                zone["wind_north"] = previous_zone["wind_north"] + (
+                    zone["wind_north"] - previous_zone["wind_north"]
+                ) * alpha
+
+            zone["shape"] = self._eased_shape(
+                previous_zone.get("shape"),
+                zone.get("shape"),
+                alpha,
+            )
+            scale = min(
+                1.0,
+                float(previous_zone.get("_fade_in_scale", 1.0)) + fade_step,
+            )
+            zone["_fade_in_scale"] = scale
+            # Strength eases too: a target strength can still step in
+            # one tick (an upstream-reinforcement contribution toggling
+            # with a blocker or a source appearing), and that step must
+            # not read as the wave vanishing under the glider. The
+            # render/blocked fades already smooth most changes; this
+            # closes the remainder — asymmetrically, rising quickly
+            # (a wave establishing) and falling slowly (a wave dying).
+            target_strength = zone["strength"] * scale
+            previous_strength = float(
+                previous_zone.get("strength", target_strength)
+            )
+            strength_alpha = self._transition_alpha(
+                elapsed_seconds,
+                WAVE_BAND_STRENGTH_RISE_SECONDS
+                if target_strength > previous_strength
+                else WAVE_BAND_TRANSITION_SECONDS,
+            )
+            eased_strength = previous_strength + (
+                target_strength - previous_strength
+            ) * strength_alpha
+
+            if abs(target_strength - eased_strength) < 0.001:
+                eased_strength = target_strength
+
+            zone["strength"] = eased_strength
+
+        for previous_index, previous_zone in enumerate(previous):
+            if previous_index in used_previous:
+                continue
+
+            initial_strength = float(previous_zone.get("strength", 0.0))
+            # Stronger ghosts fade slower: a full-strength band takes
+            # the plain fade plus the established extension.
+            duration_seconds = (
+                WAVE_BAND_FADE_SECONDS
+                + WAVE_BAND_FADE_ESTABLISHED_SECONDS * initial_strength
+            )
+            remaining = 1.0 - (elapsed_seconds / duration_seconds)
+
+            if initial_strength <= 0.0 or remaining <= 0.0:
+                continue
+
+            ghost = dict(previous_zone)
+            ghost["_ghost"] = True
+            ghost["_ghost_age_seconds"] = elapsed_seconds
+            ghost["_ghost_initial_strength"] = initial_strength
+            ghost["_ghost_duration_seconds"] = duration_seconds
+            ghost["strength"] = initial_strength * remaining
+            active_ghosts.append(ghost)
+
+        return zones + active_ghosts, active_ghosts
+
+    def _eased_shape(self, previous_shape, target_shape, alpha):
+        """Previous crest shape eased toward the target's stations.
+
+        The target is resampled at the previous stations' along
+        positions, so a shape whose station count changed (a longer
+        or shorter crest segment) still glides instead of snapping.
+        """
+        if not previous_shape or not target_shape:
+            return target_shape
+
+        resampled = self._shape_at_alongs(
+            target_shape,
+            [station[0] for station in previous_shape],
+        )
+
+        return tuple(
+            (
+                along_m,
+                cross_m + (target_cross_m - cross_m) * alpha,
+                width_factor
+                + (target_width_factor - width_factor) * alpha,
+            )
+            for (along_m, cross_m, width_factor), (
+                _along_m,
+                target_cross_m,
+                target_width_factor,
+            ) in zip(previous_shape, resampled)
+        )
+
+    @staticmethod
+    def _shape_at_alongs(shape, alongs_m):
+        """Crest shape stations resampled at the given along positions."""
+        stations = sorted(shape, key=lambda station: station[0])
+        resampled = []
+
+        for along_m in alongs_m:
+            if along_m <= stations[0][0]:
+                resampled.append(
+                    (along_m, stations[0][1], stations[0][2])
+                )
+                continue
+
+            if along_m >= stations[-1][0]:
+                resampled.append(
+                    (along_m, stations[-1][1], stations[-1][2])
+                )
+                continue
+
+            for first, second in zip(stations, stations[1:]):
+                if first[0] <= along_m <= second[0]:
+                    span = second[0] - first[0]
+                    fraction = (
+                        0.0 if span <= 0.0 else (along_m - first[0]) / span
+                    )
+                    resampled.append(
+                        (
+                            along_m,
+                            first[1]
+                            + (second[1] - first[1]) * fraction,
+                            first[2]
+                            + (second[2] - first[2]) * fraction,
+                        )
+                    )
+                    break
+
+        return resampled
 
     def _advance_band_spacing(self, elapsed_seconds):
         """Ease the geometry spacing toward the wind-derived target.
@@ -2042,7 +2451,59 @@ class WaveMap:
 
         self.band_spacing_m = self._smoothed_band_spacing_m
 
+        # The bearing the bands are laid out along eases the same way:
+        # centres sit at multiples of the spacing along the wind, so a
+        # sampled direction jump (region step, sampler switching site)
+        # would otherwise teleport the zones under the glider in a tick.
+        if self.wind_to_bearing_degrees is None:
+            # Keep the last bearing: resetting it would snap the
+            # zones to the returning wind in one tick.
+            pass
+        elif self._smoothed_geometry_wind_degrees is None:
+            self._smoothed_geometry_wind_degrees = (
+                self.wind_to_bearing_degrees
+            )
+        else:
+            alpha = self._transition_alpha(
+                max(0.0, float(elapsed_seconds)),
+                WAVE_GEOMETRY_WIND_TRANSITION_SECONDS,
+            )
+            turn = (
+                (
+                    self.wind_to_bearing_degrees
+                    - self._smoothed_geometry_wind_degrees
+                    + 180.0
+                )
+                % 360.0
+            ) - 180.0
+            self._smoothed_geometry_wind_degrees = (
+                self._smoothed_geometry_wind_degrees + turn * alpha
+            ) % 360.0
+
         return self.band_spacing_m
+
+    def _geometry_wind_bearing(self):
+        """Wind bearing band centres are laid out along (smoothed)."""
+        if self._smoothed_geometry_wind_degrees is not None:
+            return self._smoothed_geometry_wind_degrees
+
+        return self.wind_to_bearing_degrees
+
+    @staticmethod
+    def _move_toward(current, target, elapsed_seconds, transition_seconds):
+        """Move ``current`` toward ``target`` at a fixed rate (linear)."""
+        step = max(0.0, elapsed_seconds) / max(
+            0.001, transition_seconds
+        )
+        delta = target - current
+
+        if delta > step:
+            return current + step
+
+        if delta < -step:
+            return current - step
+
+        return target
 
     def _band_spacing(self):
         """Half wavelength; lee wavelength grows with wind speed."""
@@ -2086,7 +2547,7 @@ class WaveMap:
             return False
 
         wind_east, wind_north = self._vector(
-            self.wind_to_bearing_degrees,
+            self._geometry_wind_bearing(),
             1.0,
         )
         spacing = self.band_spacing_m
@@ -2125,7 +2586,7 @@ class WaveMap:
             return False
 
         wind_east, wind_north = self._vector(
-            self.wind_to_bearing_degrees,
+            self._geometry_wind_bearing(),
             1.0,
         )
         emitted = 0
@@ -2177,7 +2638,7 @@ class WaveMap:
             return
 
         wind_east, wind_north = self._vector(
-            self.wind_to_bearing_degrees,
+            self._geometry_wind_bearing(),
             1.0,
         )
         spacing = self.band_spacing_m
@@ -2497,7 +2958,7 @@ class WaveMap:
             return float("inf")
 
         wind_east, wind_north = self._vector(
-            self.wind_to_bearing_degrees,
+            self._geometry_wind_bearing(),
             1.0,
         )
         along_east, along_north = self._vector(

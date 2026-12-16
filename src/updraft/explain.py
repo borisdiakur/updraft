@@ -13,13 +13,17 @@ candidate that is drawn but currently lifts nothing.
 
 import math
 import re
+import time
 
 from .constants import (
+    WAVE_BAND_SPACING_MAX_M,
     WAVE_BAND_SPACING_MIN_M,
     WAVE_MIN_CROSSWIND_ANGLE_DEGREES,
     WAVE_MIN_CROSSWIND_MPS,
     WAVE_ROTOR_FULL_AGL_M,
     WAVE_ROTOR_TOP_AGL_M,
+    WAVE_SOURCE_PROMOTION_CONFIDENCE,
+    WAVE_SOURCE_PROMOTION_SECONDS,
     WAVE_WIND_HISTORY_SECONDS,
 )
 from .lift_map import (
@@ -42,7 +46,20 @@ WAVE_BETWEEN_ZONE_FRACTION = 0.12
 # half-range of the glider (ui.DIAGNOSTIC_MAP_RANGE_M), on top of the
 # strength visibility threshold above.
 VISIBLE_RANGE_M = 4000.0
+# The nearest lift is still reported beyond the map's range: a wave
+# whose lenticular cloud is visible in the sim ahead of the glider
+# must not be denied by the panel. Beyond this the wave is out of
+# sight in every view and "no wave nearby" is plainly true.
+REPORT_RANGE_M = 12000.0
 COMPASS_POINTS = ("N", "NE", "E", "SE", "S", "SW", "W", "NW")
+# A no-wave reason (no ridge / too little wind / wave forming) is only
+# replaced once the different reason has persisted this long. The raw
+# predicates behind those reasons (scan completion, wind eligibility,
+# source promotion) flip within seconds of each other while a wave
+# establishes or decays, and swapping the pilot-facing reason on every
+# flip reads as the wave itself hopping about. The first reason after
+# a reset shows immediately; established states are held.
+EXPLAIN_STATE_CONFIRM_SECONDS = 10.0
 
 
 def _compass_direction(east_m, north_m):
@@ -217,6 +234,17 @@ def _sink_ring_factor(distance_m, inner_m, outer_m):
     )
 
 
+def _thermal_visible_threshold_mps(settings):
+    """Smallest thermal value the normal heat map draws, in m/s.
+
+    Mirrors ui.draw_lift_heat: a cell is drawn when its value reaches
+    VISIBLE_LIFT_FRACTION of max(0.5, thermal_strength_mps). The 0.5
+    floor keeps a zero strength setting from counting a zero lift as
+    visible. Developer mode draws candidates at any strength.
+    """
+    return VISIBLE_LIFT_FRACTION * max(0.5, settings.thermal_strength_mps)
+
+
 def _thermal_state(candidate, settings):
     distance_m = candidate.get("distance_m", 0.0)
     core_m = candidate.get("core_radius_m", 0.0)
@@ -253,9 +281,10 @@ def _thermal_state(candidate, settings):
         ),
         "in_core": distance_m < core_m,
         "in_ring": inner_m < distance_m < outer_m,
+        # Whether the core centre colours a heat-map cell (bell 1 there).
         "map_visible": (
-            strength_setting > 0.0
-            and base >= VISIBLE_LIFT_FRACTION
+            strength_setting * base
+            >= _thermal_visible_threshold_mps(settings)
         ),
         "top_fraction": _thermal_top_fraction(candidate),
     }
@@ -266,10 +295,7 @@ def _nearest_thermal(candidates, settings, dev_mode, heading_degrees=None):
         return [("info", "No thermal found near you yet.")], False, False
 
     states = [_thermal_state(candidate, settings) for candidate in candidates]
-    threshold = VISIBLE_LIFT_FRACTION * max(
-        0.0,
-        settings.thermal_strength_mps,
-    )
+    threshold = _thermal_visible_threshold_mps(settings)
     visible_lift = [
         state
         for state in states
@@ -308,7 +334,21 @@ def _nearest_thermal(candidates, settings, dev_mode, heading_degrees=None):
         chosen = max(visible_sink, key=lambda state: -state["sink_strength"])
         return _thermal_lines(chosen, settings, dev_mode, heading_degrees), False, True
 
-    local_core = [state for state in states if state["in_core"]]
+    # Only a thermal strong enough to colour a heat-map cell is drawn
+    # in the normal map (developer mode, handled above, draws every
+    # candidate circle). A core candidate below that cutoff -- dormant,
+    # faded at its top, dying, still growing, weak-environment, or at a
+    # fading edge -- must not be described here; fall through to a
+    # drawn thermal or "No thermal nearby." A drawn candidate whose
+    # lift at the glider is below the cutoff (edge bell) still reaches
+    # _thermal_lines and is explained there.
+    local_core = [
+        state
+        for state in states
+        if state["in_core"]
+        and state["map_visible"]
+        and state["candidate"].get("lifecycle_phase") != "Dormant"
+    ]
 
     if local_core:
         chosen = min(local_core, key=lambda state: state["distance_m"])
@@ -332,10 +372,7 @@ def _nearest_thermal(candidates, settings, dev_mode, heading_degrees=None):
 
 def _thermal_lines(state, settings, dev_mode, heading_degrees=None):
     candidate = state["candidate"]
-    threshold = VISIBLE_LIFT_FRACTION * max(
-        0.0,
-        settings.thermal_strength_mps,
-    )
+    threshold = _thermal_visible_threshold_mps(settings)
     phase = candidate.get("lifecycle_phase")
     percent = candidate.get("lifecycle_factor", 0.0) * 100.0
     top = state["top_fraction"]
@@ -367,7 +404,14 @@ def _thermal_lines(state, settings, dev_mode, heading_degrees=None):
             else:
                 lines.append(("ok", f"In thermal lift ({lift:.1f} m/s)."))
         elif phase == "Dormant":
-            lines.append(("bad", "This thermal is resting: no lift right now."))
+            # Only developer mode draws a resting thermal's candidate
+            # circle; in the normal map it is not shown at all.
+            if dev_mode:
+                lines.append(
+                    ("bad", "This thermal is resting: no lift right now.")
+                )
+            else:
+                lines.append(("info", "No thermal nearby."))
         elif top is not None and top > NEAR_TOP_FRACTION:
             lines.append(
                 (
@@ -559,7 +603,9 @@ def explain_waves(
                 _wave_outside_or_between(wave_map, settings, dev_mode)
             )
         else:
-            return _wave_without_geometry(settings, wave_map, dev_mode)
+            return _debounced_wave_reason(
+                wave_map, _wave_without_geometry(settings, wave_map, dev_mode)
+            )
 
     if altitude_factor < LOW_ALTITUDE_FACTOR:
         lines.append(
@@ -742,12 +788,24 @@ def _wave_zone_distance(zone):
 
 
 def _nearest_wave_zone(wave_map, settings, dev_mode):
+    """Nearest wave *lift* band (never a rotor, never sink).
+
+    Rotors and sink bands sit between the lift bands, so counting
+    them here reported a nearby rotor/sink as "the next wave" even
+    with lift just beyond it. Outside the wave the pilot is looking
+    for lift, so that is what gets a distance and direction. Sink
+    and rotor position are described only when the glider is
+    actually in one (see `_wave_zone_position`), or via the
+    between-zones message.
+    """
     best = None
     altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
     bands = list(getattr(wave_map, "wave_bands", ()) or ())
-    rotors = list(getattr(wave_map, "rotor_zones", ()) or ())
 
     for band in bands:
+        if band.get("kind") != "Lift":
+            continue
+
         # In non-dev mode a band too weak to colour any heat cell is not
         # a wave the glider can see, however close its geometry is.
         if not _wave_zone_peak_visible(
@@ -756,16 +814,11 @@ def _nearest_wave_zone(wave_map, settings, dev_mode):
             continue
 
         distance_m = _wave_zone_distance(band)
-        label = (
-            "wave lift"
-            if band.get("kind") == "Lift"
-            else "wave sink"
-        )
 
         if best is None or distance_m < best["distance_m"]:
             best = {
                 "distance_m": distance_m,
-                "label": label,
+                "label": "wave lift",
                 "kind": band.get("kind"),
                 "direction": _compass_direction(
                     band.get("center_relative_east_m", 0.0),
@@ -773,31 +826,101 @@ def _nearest_wave_zone(wave_map, settings, dev_mode):
                 ),
             }
 
-    if settings.wave_rotor_enabled or dev_mode:
-        for zone in rotors:
-            distance_m = _wave_zone_distance(zone)
-
-            if best is None or distance_m < best["distance_m"]:
-                best = {
-                    "distance_m": distance_m,
-                    "label": "rotor",
-                    "kind": "Rotor",
-                    "direction": _compass_direction(
-                        zone.get("center_relative_east_m", 0.0),
-                        zone.get("center_relative_north_m", 0.0),
-                    ),
-                }
-
     return best
+
+
+def _visible_sink_nearby(wave_map, settings, dev_mode):
+    """A visible sink band within map range (for the no-lift message)."""
+    altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
+
+    for band in getattr(wave_map, "wave_bands", ()) or ():
+        if band.get("kind") != "Sink":
+            continue
+
+        if _wave_zone_peak_visible(
+            band, settings, altitude_factor, dev_mode
+        ) and _wave_zone_distance(band) <= VISIBLE_RANGE_M:
+            return True
+
+    return False
+
+
+def _source_crest_distance_m(wave_map, source):
+    """Distance from the glider to a source's crest (0 if unknown)."""
+    east_m = source.get("east_m")
+    north_m = source.get("north_m")
+
+    if east_m is None or north_m is None:
+        return 0.0
+
+    return math.hypot(
+        east_m - getattr(wave_map, "aircraft_east_m", 0.0),
+        north_m - getattr(wave_map, "aircraft_north_m", 0.0),
+    )
+
+
+def _candidate_is_imminent(wave_map, source):
+    """A candidate close enough to promotion to call it forming.
+
+    A candidate is a hypothesis, not a wave: most early candidates
+    never promote, so claiming a wave is forming for any of them
+    sets an expectation that then visibly breaks when the candidate
+    dies. Only a candidate within reach of the promotion thresholds
+    (confidence and age), wind-eligible and within map range, earns
+    the word.
+    """
+    return (
+        source.get("wind_eligible", False)
+        and source.get("confidence", 0.0)
+        >= 0.75 * WAVE_SOURCE_PROMOTION_CONFIDENCE
+        and source.get("candidate_age_seconds", 0.0)
+        >= 0.75 * WAVE_SOURCE_PROMOTION_SECONDS
+        and _source_crest_distance_m(wave_map, source) <= VISIBLE_RANGE_M
+    )
+
+
+def _wave_is_forming(wave_map):
+    """Evidence a wave is about to appear: an imminent candidate, or
+    an active source already rendering in (render strength > 0 with
+    a positive target) whose crest is close enough for its first
+    band to reach the map."""
+    for source in getattr(wave_map, "regional_sources", ()) or ():
+        if source.get("removing", False):
+            continue
+
+        if source.get("state") == "candidate":
+            if _candidate_is_imminent(wave_map, source):
+                return True
+        elif (
+            source.get("state") == "active"
+            and source.get("render_strength", 0.0) > 0.0
+            and source.get("strength", 0.0) > 0.0
+            and _source_crest_distance_m(wave_map, source)
+            <= REPORT_RANGE_M + WAVE_BAND_SPACING_MAX_M
+        ):
+            return True
+
+    return False
 
 
 def _wave_outside_or_between(wave_map, settings, dev_mode):
     nearest = _nearest_wave_zone(wave_map, settings, dev_mode)
 
-    if nearest is None or nearest["distance_m"] > VISIBLE_RANGE_M:
-        # No visible zone within map range (too weak to colour the heat
-        # map, only disabled rotors, or beyond the map range): plainly,
-        # there is no wave nearby to describe.
+    if nearest is None and _wave_is_forming(wave_map):
+        # Bands exist but are not yet visible (a wave rendering in):
+        # say so instead of contradicting the forming message with
+        # "no wave nearby" for the few seconds until they colour in.
+        return ("info", "A wave is forming nearby.")
+
+    if nearest is None or nearest["distance_m"] > REPORT_RANGE_M:
+        # No visible lift within reporting range (too weak to colour
+        # the heat map, or beyond where a wave can be seen at all).
+        # If a sink band is drawn nearby, say plainly there is no
+        # *lift* nearby rather than pointing at the sink as if it
+        # were the wave sought.
+        if _visible_sink_nearby(wave_map, settings, dev_mode):
+            return ("info", "No wave lift nearby.")
+
         return ("info", "No wave nearby.")
 
     spacing_m = max(
@@ -825,6 +948,46 @@ def _wave_outside_or_between(wave_map, settings, dev_mode):
         f"No wave here: nearest {nearest['label']} is "
         f"{nearest['distance_m']:.0f} m away to the {nearest['direction']}.",
     )
+
+
+def _debounced_wave_reason(wave_map, lines):
+    """Hold a no-wave reason until a different one has persisted.
+
+    The displayed reason is state on the wave map (the first reason
+    shows immediately). A different candidate reason must persist for
+    EXPLAIN_STATE_CONFIRM_SECONDS before it replaces the displayed
+    one; returning to the displayed reason clears the pending change.
+    """
+    candidate = tuple(lines)
+    displayed = getattr(wave_map, "_explain_displayed_reason", None)
+    now = time.monotonic()
+
+    if displayed is None:
+        wave_map._explain_displayed_reason = candidate
+        wave_map._explain_pending_reason = None
+        wave_map._explain_pending_since = None
+        return lines
+
+    if candidate == displayed:
+        wave_map._explain_pending_reason = None
+        wave_map._explain_pending_since = None
+        return list(displayed)
+
+    pending = getattr(wave_map, "_explain_pending_reason", None)
+    pending_since = getattr(wave_map, "_explain_pending_since", None)
+
+    if pending != candidate or pending_since is None:
+        wave_map._explain_pending_reason = candidate
+        wave_map._explain_pending_since = now
+        return list(displayed)
+
+    if now - pending_since >= EXPLAIN_STATE_CONFIRM_SECONDS:
+        wave_map._explain_displayed_reason = candidate
+        wave_map._explain_pending_reason = None
+        wave_map._explain_pending_since = None
+        return lines
+
+    return list(displayed)
 
 
 def _wave_without_geometry(settings, wave_map, dev_mode):
@@ -870,20 +1033,32 @@ def _wave_without_geometry(settings, wave_map, dev_mode):
         return [("bad", _wave_wind(wave_map, source))]
 
     if source.get("state") == "candidate":
+        if not _candidate_is_imminent(wave_map, source):
+            # An early candidate may never promote; do not call it
+            # a forming wave. Plainly: no wave nearby (yet).
+            return [("info", "No wave nearby.")]
+
         if dev_mode:
-            return [("warn", "A wave is forming behind the ridge.")]
+            return [("warn", "A wave is forming nearby.")]
 
         return [
             (
                 "info",
-                "No wave is shown yet: a wave is forming behind the ridge.",
+                "No wave is shown yet: a wave is forming nearby.",
             )
         ]
+
+    if _source_crest_distance_m(wave_map, source) > (
+        REPORT_RANGE_M + WAVE_BAND_SPACING_MAX_M
+    ):
+        # Promoted, but too far away for any band to be seen:
+        # do not claim a nearby active wave the pilot cannot see.
+        return [("info", "No wave nearby.")]
 
     lines = [
         (
             "info",
-            "No wave zone reaches you: the wave is active behind the ridge.",
+            "No wave zone reaches you: the wave is active nearby.",
         )
     ]
 

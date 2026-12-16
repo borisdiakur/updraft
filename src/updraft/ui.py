@@ -658,15 +658,6 @@ class ControlPanel:
                 "%.0f N/s",
             )
         )
-        _, settings.wave_force_gate_close_ramp_n_per_second = (
-            imgui.slider_float(
-                "Wave gate-close zero-out ramp",
-                settings.wave_force_gate_close_ramp_n_per_second,
-                500.0,
-                20000.0,
-                "%.0f N/s",
-            )
-        )
         settings.validate()
 
     def draw_diagnostic_map(

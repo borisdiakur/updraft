@@ -42,6 +42,8 @@ class WeatherState:
         self.vertical_wind_samples = []
         self.wave_wind_history = []
         self.wave_wind_history_age_seconds = 0.0
+        self._wave_wind_jump_streak = 0
+        self._wave_wind_baseline = None
         self.last_wave_wind_position = None
         self.last_wave_reference = None
         self.wave_reference = None
@@ -131,6 +133,8 @@ class WeatherState:
     def clear_wave_wind_history(self):
         self.wave_wind_history = []
         self.wave_wind_history_age_seconds = 0.0
+        self._wave_wind_jump_streak = 0
+        self._wave_wind_baseline = None
         self.last_wave_wind_position = None
         self.last_wave_reference = None
 
@@ -296,11 +300,15 @@ class WeatherState:
 
         if self._wave_reference_changed(reference):
             self.wave_wind_history = []
+            self._wave_wind_jump_streak = 0
+            self._wave_wind_baseline = None
 
         self.last_wave_reference = reference
 
         if self._wave_wind_position_jumped(latitude, longitude):
             self.wave_wind_history = []
+            self._wave_wind_jump_streak = 0
+            self._wave_wind_baseline = None
 
         self.last_wave_wind_position = (latitude, longitude)
         record = {
@@ -313,13 +321,32 @@ class WeatherState:
             "label": sample["label"],
         }
 
-        if self.wave_wind_history and self._wave_wind_jumped(
-            self.wave_wind_history[-1],
-            record,
-        ):
-            # X-Plane reloads weather in steps. Restart the window instead
-            # of reporting the step itself as an unsteady wind.
-            self.wave_wind_history = []
+        if self.wave_wind_history:
+            baseline = self._wave_wind_baseline
+            if baseline is None:
+                baseline = self.wave_wind_history[-1]
+
+            if self._wave_wind_jumped(baseline, record):
+                self._wave_wind_jump_streak += 1
+
+                if self._wave_wind_jump_streak >= 2:
+                    # X-Plane reloads weather in steps: two samples in
+                    # a row away from the last settled wind are a new
+                    # regime, so restart the window instead of reporting
+                    # the step itself as an unsteady wind. A single
+                    # jumped sample is kept as an outlier (the gate's
+                    # robust spread trims it), so one glitch — a sampler
+                    # switching site for a second — cannot wipe a window
+                    # that is otherwise establishing the wave gate.
+                    self.wave_wind_history = []
+                    self._wave_wind_jump_streak = 0
+                    self._wave_wind_baseline = record
+            else:
+                self._wave_wind_jump_streak = 0
+                self._wave_wind_baseline = record
+        else:
+            self._wave_wind_jump_streak = 0
+            self._wave_wind_baseline = record
 
         self.wave_wind_history.append(record)
         self.trim_wave_wind_history()

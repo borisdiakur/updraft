@@ -5,7 +5,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from updraft.explain import explain_thermals, explain_waves
+from updraft.explain import (
+    EXPLAIN_STATE_CONFIRM_SECONDS,
+    explain_thermals,
+    explain_waves,
+)
 from updraft.settings import Settings
 
 
@@ -112,6 +116,10 @@ class TestExplainThermals(unittest.TestCase):
         )
 
     def test_faded_top_does_not_claim_full_strength(self):
+        # At 1980 m of 2000 m the vertical fade drops the core below
+        # the heat-map cutoff, so the normal map draws no thermal and
+        # there is no faded top to describe (dev mode, tested below,
+        # draws the candidate circle and does describe it).
         lines = thermals(
             [
                 thermal(
@@ -123,7 +131,8 @@ class TestExplainThermals(unittest.TestCase):
         )
         texts = [text for _, text in lines]
         self.assertFalse(any("full strength" in text for text in texts))
-        self.assertIn("Near the top", lines[0][1])
+        self.assertFalse(any("Near the top" in text for text in texts))
+        self.assertEqual(lines, [("info", "No thermal nearby.")])
 
     def test_nearest_visible_thermal_gives_distance_and_direction(self):
         lines = thermals(
@@ -158,10 +167,12 @@ class TestExplainThermals(unittest.TestCase):
         )
 
     def test_no_drawn_thermal_is_not_reported_as_lift(self):
+        # environment_factor 0.01 keeps the core below the heat-map
+        # cutoff: no thermal is drawn, so none is described either.
         lines = thermals([thermal(environment_factor=0.01)])
         texts = [text for _, text in lines]
         self.assertFalse(any("In thermal lift" in text for text in texts))
-        self.assertIn("too weak", texts[0])
+        self.assertEqual(lines, [("info", "No thermal nearby.")])
 
     def test_dev_mode_describes_a_faded_candidate_circle(self):
         settings = Settings()
@@ -172,6 +183,130 @@ class TestExplainThermals(unittest.TestCase):
         )
         self.assertEqual(lines[0][0], "warn")
         self.assertIn("Near the top", lines[0][1])
+
+    def test_dormant_thermal_is_not_described_in_normal_mode(self):
+        # A dormant thermal lifts nothing and colours no heat-map cell,
+        # so in the normal map there is no thermal to describe.
+        lines = thermals(
+            [thermal(lifecycle_phase="Dormant", lifecycle_factor=0.0)]
+        )
+        texts = [text for _, text in lines]
+        self.assertFalse(any("resting" in text for text in texts))
+        self.assertEqual(lines, [("info", "No thermal nearby.")])
+
+    def test_dormant_thermal_is_described_in_dev_mode(self):
+        # Developer mode draws the candidate circle even while the
+        # thermal rests, so the resting state is worth explaining.
+        settings = Settings()
+        settings.dev_mode = True
+        lines = thermals(
+            [thermal(lifecycle_phase="Dormant", lifecycle_factor=0.0)],
+            settings=settings,
+        )
+        self.assertIn(
+            ("bad", "This thermal is resting: no lift right now."), lines
+        )
+
+    def test_dormant_thermal_does_not_hide_a_drawn_thermal(self):
+        lines = thermals(
+            [
+                thermal(lifecycle_phase="Dormant", lifecycle_factor=0.0),
+                thermal(
+                    distance_m=1200.0,
+                    relative_east_m=850.0,
+                    relative_north_m=850.0,
+                ),
+            ]
+        )
+        texts = [text for _, text in lines]
+        self.assertFalse(any("resting" in text for text in texts))
+        self.assertIn("Nearest thermal is 1200 m away to the NE.", texts[0])
+
+    def test_undrawn_weak_thermals_are_not_described_in_normal_mode(self):
+        # Every weak-core reason shares the dormant one's leak: the
+        # core is inside its core radius but its base strength is
+        # below the heat-map cutoff, so the normal map draws nothing.
+        cases = [
+            thermal(lifecycle_phase="Decaying", lifecycle_factor=0.02),
+            thermal(lifecycle_phase="Growing", lifecycle_factor=0.02),
+            thermal(fade_factor=0.02),
+        ]
+        for candidate in cases:
+            with self.subTest(candidate=candidate):
+                lines = thermals([candidate])
+                self.assertEqual(lines, [("info", "No thermal nearby.")])
+
+    def test_dev_mode_describes_undrawn_weak_thermals(self):
+        # Developer mode draws the candidate circle at any strength,
+        # so the same weak cores are explained there.
+        settings = Settings()
+        settings.dev_mode = True
+        cases = [
+            (
+                thermal(lifecycle_phase="Decaying", lifecycle_factor=0.02),
+                "almost died out",
+            ),
+            (
+                thermal(lifecycle_phase="Growing", lifecycle_factor=0.02),
+                "still too weak",
+            ),
+            (
+                thermal(environment_factor=0.01),
+                "too weak to show here",
+            ),
+            (
+                thermal(fade_factor=0.02),
+                "below the map's display threshold",
+            ),
+        ]
+        for candidate, expected in cases:
+            with self.subTest(expected=expected):
+                lines = thermals([candidate], settings=settings)
+                self.assertIn(expected, lines[0][1])
+
+    def test_drawn_thermal_at_core_edge_is_still_described(self):
+        # Base strength is above the cutoff (the core centre colours
+        # cells) but the edge fade leaves no lift at the glider, 99 m
+        # into a 100 m core faded from halfway: the drawn thermal is
+        # still explained in normal mode.
+        lines = thermals(
+            [
+                thermal(
+                    distance_m=99.0,
+                    edge_fade_fraction=0.5,
+                    thermal_height_agl_m=1800.0,
+                )
+            ]
+        )
+        self.assertIn("Near the top", lines[0][1])
+
+        lines = thermals(
+            [thermal(distance_m=99.0, edge_fade_fraction=0.5)]
+        )
+        self.assertIn("fading edge", lines[0][1])
+
+    def test_undrawn_thermal_does_not_hide_a_drawn_thermal(self):
+        lines = thermals(
+            [
+                thermal(thermal_height_agl_m=1980.0),
+                thermal(
+                    distance_m=1200.0,
+                    relative_east_m=850.0,
+                    relative_north_m=850.0,
+                ),
+            ]
+        )
+        texts = [text for _, text in lines]
+        self.assertFalse(any("Near the top" in text for text in texts))
+        self.assertIn("Nearest thermal is 1200 m away to the NE.", texts[0])
+
+    def test_zero_thermal_strength_draws_no_thermal(self):
+        # A zero strength setting colours no cell (the heat map's
+        # reference strength floors at 0.5 m/s), so no lift is claimed.
+        settings = Settings()
+        settings.thermal_strength_mps = 0.0
+        lines = thermals([thermal()], settings=settings)
+        self.assertEqual(lines, [("info", "No thermal nearby.")])
 
     def test_rejection_is_translated(self):
         lines = thermals([thermal(status="Rejected: precipitation")])
@@ -261,6 +396,147 @@ class TestExplainWaves(unittest.TestCase):
         self.assertIn(
             "nearest wave lift is 900 m away to the NE.", lines[0][1]
         )
+
+    def test_nearest_wave_is_a_band_not_a_rotor(self):
+        # The rotor sits between bands and its edge is nearer, but
+        # the next *wave* is the lift band beyond it.
+        lines = waves(
+            [self.source()],
+            wave_bands=[
+                band("Lift", center_east_m=2000.0, center_north_m=2000.0)
+            ],
+            rotor_zones=[band("Rotor", center_east_m=800.0)],
+        )
+
+        self.assertIn(
+            "nearest wave lift is 900 m away to the NE.", lines[0][1]
+        )
+        self.assertNotIn("rotor", lines[0][1])
+
+    def test_nearest_wave_reported_is_lift_not_sink(self):
+        # The sink band's edge is nearer than the lift band's, but
+        # outside the wave the pilot is looking for lift.
+        lines = waves(
+            [self.source()],
+            wave_bands=[
+                band("Sink", center_east_m=2000.0),
+                band("Lift", center_east_m=3500.0),
+            ],
+        )
+
+        self.assertIn(
+            "nearest wave lift is 2400 m away to the E.", lines[0][1]
+        )
+        self.assertNotIn("sink", lines[0][1])
+
+    def test_sink_only_nearby_reports_no_lift(self):
+        lines = waves(
+            [self.source()],
+            wave_bands=[band("Sink", center_east_m=2000.0)],
+        )
+
+        self.assertIn("No wave lift nearby.", lines[0][1])
+        self.assertNotIn("nearest wave sink", lines[0][1])
+
+    def test_no_wave_reason_does_not_hop_between_reasons(self):
+        # The displayed reason only changes once a different reason
+        # has persisted for the confirm window; until then the
+        # established reason is held.
+        wmap = types.SimpleNamespace(
+            regional_sources=[],
+            regional_keys=[],
+            regional_cells={},
+            environment_eligible=True,
+            environment_message="steady",
+            wind_to_bearing_degrees=90.0,
+            wind_speed_mps=12.0,
+            altitude_factor=1.0,
+            wave_bands=[],
+            rotor_zones=[],
+            band_spacing_m=2500.0,
+        )
+        settings = Settings()
+
+        lines = explain_waves(settings, wmap)
+        self.assertIn("No ridge nearby", lines[0][1])
+
+        # A wind reason appears (source present, wind ineligible)...
+        wmap.regional_sources = [
+            self.source(
+                wind_eligible=False, crosswind_angle_degrees=20.0
+            )
+        ]
+        lines = explain_waves(settings, wmap)
+        self.assertIn("No ridge nearby", lines[0][1])
+
+        # ...and replaces the held reason only after persisting.
+        wmap._explain_pending_since -= (
+            EXPLAIN_STATE_CONFIRM_SECONDS + 1.0
+        )
+        lines = explain_waves(settings, wmap)
+        self.assertIn("does not cross the ridge", lines[0][1])
+
+    def test_early_candidate_is_not_called_a_forming_wave(self):
+        # A fresh candidate is a hypothesis, not a forming wave: it
+        # may never promote, so the explainer must not promise one.
+        lines = waves(
+            [
+                self.source(
+                    state="candidate",
+                    confidence=0.1,
+                    candidate_age_seconds=1.0,
+                    east_m=1000.0,
+                    north_m=0.0,
+                )
+            ]
+        )
+
+        self.assertIn("No wave nearby.", [text for _, text in lines])
+        self.assertNotIn("forming", lines[0][1])
+
+    def test_imminent_candidate_is_called_forming(self):
+        lines = waves(
+            [
+                self.source(
+                    state="candidate",
+                    confidence=0.9,
+                    candidate_age_seconds=10.0,
+                    east_m=1000.0,
+                    north_m=0.0,
+                )
+            ]
+        )
+
+        self.assertIn(
+            "No wave is shown yet: a wave is forming nearby.",
+            lines[0][1],
+        )
+
+    def test_rendering_in_bands_do_not_contradict_forming(self):
+        # Bands exist but are below the heat visibility threshold
+        # (rendering in after promotion): forming, not "no wave".
+        lines = waves(
+            [
+                self.source(
+                    state="active",
+                    strength=0.5,
+                    render_strength=0.05,
+                    east_m=1000.0,
+                    north_m=0.0,
+                )
+            ],
+            wave_bands=[band("Lift", center_east_m=3000.0, strength=0.01)],
+        )
+
+        self.assertIn("forming nearby", lines[0][1])
+
+    def test_far_active_source_is_not_called_nearby(self):
+        lines = waves(
+            [self.source(state="active", east_m=20000.0, north_m=0.0)]
+        )
+
+        self.assertIn("No wave nearby.", [text for _, text in lines])
+        self.assertNotIn("active nearby", lines[0][1])
 
     def test_gap_between_drawn_bands_is_between_zones(self):
         lines = waves(

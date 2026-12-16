@@ -3,3 +3,4 @@ __pycache__/
 *.py[cod]
 Updraft_settings.json
 temp/
+deploy.sh

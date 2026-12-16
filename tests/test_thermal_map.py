@@ -12,7 +12,10 @@ from updraft.constants import (
     CLOUD_THERMAL_SOURCE_HOLD_SECONDS,
     THERMAL_CANDIDATE_FADE_SECONDS,
     THERMAL_DRIFT_MAX_DISTANCE_M,
+    THERMAL_ENVIRONMENT_CONFIRM_SECONDS,
+    THERMAL_ENVIRONMENT_FADE_SECONDS,
     THERMAL_OVERCAST_COVERAGE_PERCENT,
+    THERMAL_PLACEMENT_TRANSITION_SECONDS,
 )
 from updraft.settings import Settings
 from updraft.thermal_map import ThermalMap, core_lift_factor, thermal_intensity
@@ -639,3 +642,165 @@ class TestCandidateFading(unittest.TestCase):
             )
 
         self.assertNotIn(key, [c["key"] for c in self.tmap.candidates])
+class TestEnvironmentGateFading(unittest.TestCase):
+    """A weather verdict reaches candidates over seconds, never a tick."""
+
+    def setUp(self):
+        self.tmap = ThermalMap()
+        self.settings = Settings()
+        self.settings.cloud_thermal_coverage = 1.0
+        self.weather = make_weather(wind_speed_mps=0.0)
+        self.radar = StubRadar(cells=[cloud_cell(0.0, 0.0, ratio=0.9)])
+        self.tmap.update(
+            47.0, 11.0, 1200.0, StubTerrain(), self.weather,
+            self.settings, 0.25, self.radar,
+        )
+        self.assertTrue(self.tmap.candidates)
+        self.tmap._advance_candidate_fades(THERMAL_CANDIDATE_FADE_SECONDS)
+        self.factor = self.tmap.candidates[0]["environment_factor"]
+        self.assertGreater(self.factor, 0.9)
+        self.bad_weather = make_weather(
+            wind_speed_mps=0.0, precipitation_on_aircraft_ratio=0.9
+        )
+
+    def _update(self, weather, ticks):
+        for _ in range(ticks):
+            self.tmap.update(
+                47.0, 11.0, 1200.0, StubTerrain(), weather,
+                self.settings, 0.25, self.radar,
+            )
+
+    def test_brief_rejection_never_fades_thermals(self):
+        # One bad 1 s weather sample (4 ticks) is inside the confirm
+        # window: status and factor are both untouched.
+        self._update(self.bad_weather, 4)
+
+        for candidate in self.tmap.candidates:
+            self.assertEqual(candidate["status"], "Eligible")
+            self.assertAlmostEqual(
+                candidate["environment_factor"], self.factor
+            )
+
+    def test_sustained_rejection_fades_then_reports_rejected(self):
+        step = 0.25 / THERMAL_ENVIRONMENT_FADE_SECONDS
+        factors = []
+        statuses = []
+
+        for _ in range(120):
+            self._update(self.bad_weather, 1)
+            candidate = self.tmap.candidates[0]
+            factors.append(candidate["environment_factor"])
+            statuses.append(candidate["status"])
+
+        # Held through the confirm window, then eased to zero in steps
+        # no larger than one tick's share of the fade.
+        self.assertAlmostEqual(factors[0], self.factor)
+        self.assertTrue(any(0.0 < factor < self.factor for factor in factors))
+        for earlier, later in zip(factors, factors[1:]):
+            self.assertLessEqual(earlier - later, step + 1e-9)
+            self.assertGreaterEqual(earlier - later, -1e-9)
+
+        # Still "Eligible" while the factor fades; "Rejected" only
+        # once it has reached zero.
+        for factor, status in zip(factors, statuses):
+            if factor > 0.0:
+                self.assertEqual(status, "Eligible")
+
+        self.assertEqual(factors[-1], 0.0)
+        self.assertEqual(statuses[-1], "Rejected: precipitation")
+
+    def test_reopening_eases_the_factor_back(self):
+        confirm_ticks = int(
+            THERMAL_ENVIRONMENT_CONFIRM_SECONDS / 0.25
+        ) + 2
+        fade_ticks = int(THERMAL_ENVIRONMENT_FADE_SECONDS / 0.25) + 2
+        self._update(self.bad_weather, confirm_ticks + fade_ticks)
+        self.assertEqual(
+            self.tmap.candidates[0]["status"], "Rejected: precipitation"
+        )
+
+        self._update(self.weather, 1)
+        candidate = self.tmap.candidates[0]
+        self.assertEqual(candidate["status"], "Eligible")
+        # Back, but only by one tick's share of the fade.
+        self.assertLess(candidate["environment_factor"], self.factor)
+        self.assertLessEqual(
+            candidate["environment_factor"],
+            0.25 / THERMAL_ENVIRONMENT_FADE_SECONDS + 1e-9,
+        )
+
+        self._update(self.weather, fade_ticks + 4)
+        self.assertAlmostEqual(
+            self.tmap.candidates[0]["environment_factor"],
+            self.factor,
+            places=6,
+        )
+
+    def test_placement_quality_eases_toward_its_target(self):
+        self.settings.cloud_thermals_enabled = False
+        tmap = ThermalMap()
+        weather = make_weather(wind_speed_mps=0.0)
+
+        for _ in range(120):
+            tmap.update(
+                47.0, 11.0, 1200.0, StubTerrain(), weather,
+                self.settings, 0.25, None,
+            )
+            if tmap.scan_generation_complete and tmap.candidates:
+                break
+
+        candidate = tmap.candidates[0]
+        before = candidate["placement_quality"]
+        target = before * 0.2
+        candidate["placement_quality_target"] = target
+
+        tmap._update_drifted_positions(
+            0.0, 0.0, 1200.0, weather, self.settings, 0.25
+        )
+        moved = candidate["placement_quality"]
+        self.assertLess(moved, before)
+        self.assertGreater(moved, target)
+        self.assertAlmostEqual(
+            before - moved,
+            0.25 / THERMAL_PLACEMENT_TRANSITION_SECONDS,
+            places=9,
+        )
+
+        tmap._update_drifted_positions(
+            0.0, 0.0, 1200.0, weather, self.settings, 60.0
+        )
+        self.assertAlmostEqual(candidate["placement_quality"], target)
+
+    def test_geometry_eases_toward_remeasured_radii_and_top(self):
+        # A re-derive measures a smaller core and a lower top: the
+        # applied values must glide there, not step (a stepped radius
+        # flips lift to sink, a stepped top switches lift off).
+        candidate = self.tmap.candidates[0]
+        radius_before = candidate["base_core_radius_m"]
+        top_before = candidate["max_height_agl_m"]
+        candidate["base_core_radius_target_m"] = radius_before * 0.5
+        candidate["max_height_target_agl_m"] = top_before * 0.5
+
+        self.tmap._update_drifted_positions(
+            0.0, 0.0, 1200.0, self.weather, self.settings, 0.25
+        )
+
+        self.assertLess(candidate["base_core_radius_m"], radius_before)
+        self.assertGreater(
+            candidate["base_core_radius_m"], radius_before * 0.5
+        )
+        self.assertLess(candidate["max_height_agl_m"], top_before)
+        self.assertGreater(
+            candidate["max_height_agl_m"], top_before * 0.5
+        )
+
+        self.tmap._update_drifted_positions(
+            0.0, 0.0, 1200.0, self.weather, self.settings, 60.0
+        )
+        self.assertAlmostEqual(
+            candidate["base_core_radius_m"], radius_before * 0.5, delta=2.0
+        )
+        self.assertAlmostEqual(
+            candidate["max_height_agl_m"], top_before * 0.5, delta=2.0
+        )
+

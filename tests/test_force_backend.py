@@ -99,6 +99,14 @@ class TestRotor(unittest.TestCase):
         self.addCleanup(patcher.stop)
         self.backend = ForceBackend()
         self.backend.find_datarefs()
+        # Deterministic gusts: unseeded, ~7 gust segments in 5 s can
+        # all land on one side (or too small), flaking the excursion
+        # assertions in the turbulence test. Seed 206 is picked for
+        # its margin (~720 N both ways vs. the 100 N asserted); if
+        # the gust call sequence ever changes, this test will fail
+        # every run rather than intermittently, and the seed should
+        # be re-picked. Production keeps the unseeded RNG.
+        self.backend.rng.seed(206)
         self.settings = Settings()
         self.tmap = types.SimpleNamespace(candidates=[])
 
@@ -267,6 +275,62 @@ class TestForceBackend(unittest.TestCase):
             )
 
         self.assertAlmostEqual(self.backend.last_wave_normal_force_n, 6.0 * 290.0)
+
+    def test_closed_environment_gate_does_not_yank_wave_force(self):
+        # The environment verdict is folded into the bands' render
+        # fade by WaveMap; the force backend must not zero the force
+        # at a separate fast rate while those bands still carry lift.
+        # (The old gate-close ramp zeroed ~1160 N in a fraction of a
+        # second: rocket lift to sink in one step.)
+        self.settings.wave_force_enabled = True
+        self.settings.wave_force_normal_ramp_n_per_second = 100.0
+        wmap = types.SimpleNamespace(
+            environment_eligible=False,
+            environment_message="gate closed",
+            altitude_factor=1.0,
+            wave_bands=[
+                {
+                    "kind": "Lift",
+                    "strength": 1.0,
+                    "center_relative_east_m": 0.0,
+                    "center_relative_north_m": 0.0,
+                    "bearing_degrees": 0.0,
+                    "half_length_m": 2000.0,
+                    "half_width_m": 1000.0,
+                }
+            ],
+            rotor_zones=[],
+        )
+        target_n = (
+            self.settings.wave_strength_mps
+            * self.settings.wave_force_per_mps_n
+        )
+        self.backend.last_wave_normal_force_n = target_n
+
+        for _ in range(20):
+            self.backend.update(
+                make_aircraft(agl_m=400.0),
+                types.SimpleNamespace(candidates=[]),
+                wmap,
+                self.settings,
+                0.05,
+            )
+
+        self.assertFalse(self.backend.wave_gate_open)
+        self.assertEqual(self.backend.wave_active_zone_kind, "Lift")
+        self.assertGreater(self.backend.last_wave_normal_force_n, target_n * 0.9)
+
+    def test_missing_wave_map_ramps_wave_force_to_zero(self):
+        self.settings.wave_force_enabled = True
+        self.backend.last_wave_normal_force_n = 500.0
+
+        message = self.backend.update_wave(
+            make_aircraft(agl_m=400.0), None, self.settings, 0.05
+        )
+
+        self.assertIn("unavailable", message)
+        self.assertLess(self.backend.last_wave_normal_force_n, 500.0)
+        self.assertEqual(self.backend.wave_active_zone_kind, "None")
 
     def test_path_force_scales_inversely_with_airspeed(self):
         slow = self.backend.path_force_for_climb(2.0, make_aircraft(true_airspeed_mps=20.0), 1500.0)

@@ -200,6 +200,55 @@ class TestWaveMap(unittest.TestCase):
         self.assertFalse(weak["wind_eligible"])
         self.assertIn("cross-ridge wind", weak["eligibility_message"])
 
+    def test_source_eligibility_hysteresis_holds_until_drop_thresholds(self):
+        # Establishing eligibility needs the full thresholds; an
+        # already-eligible source keeps it through the hysteresis band
+        # (wind oscillating around the establishing values must not
+        # flap eligibility, and with it render strength, each sample).
+        wmap = WaveMap()
+        wmap.environment_eligible = True
+        wmap.environment_message = "steady"
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+
+        source = self._eligible_source(wmap, 0.0)
+        self.assertTrue(source["wind_eligible"])
+
+        # Below the establishing minimum (7.7) but above the drop
+        # threshold (6.2): still eligible, with a small strength.
+        wmap.wind_speed_mps = 7.0
+        wmap._set_source_eligibility(source)
+        self.assertTrue(source["wind_eligible"])
+        self.assertGreater(source["strength"], 0.0)
+
+        # A fresh source at the same wind is not eligible.
+        fresh = self._eligible_source(wmap, 0.0)
+        self.assertFalse(fresh["wind_eligible"])
+
+        # Below the drop threshold eligibility is lost.
+        wmap.wind_speed_mps = 6.0
+        wmap._set_source_eligibility(source)
+        self.assertFalse(source["wind_eligible"])
+
+        # Angle hysteresis likewise: re-establish square-on, then
+        # veer through the band between the drop (52 deg) and
+        # establishing (60 deg) angles.
+        wmap.wind_speed_mps = 15.0
+        source["bearing_degrees"] = 0.0
+        wmap._set_source_eligibility(source)
+        self.assertTrue(source["wind_eligible"])
+
+        source["bearing_degrees"] = 35.0  # 55 deg off the wind
+        wmap._set_source_eligibility(source)
+        self.assertTrue(source["wind_eligible"])
+
+        source["bearing_degrees"] = 45.0  # 45 deg off the wind
+        wmap._set_source_eligibility(source)
+        self.assertFalse(source["wind_eligible"])
+
+        fresh = self._eligible_source(wmap, 35.0)
+        self.assertFalse(fresh["wind_eligible"])
+
     def test_band_spacing_eases_toward_a_new_wind(self):
         wmap = self._map_with_wind()
         wmap.wind_to_bearing_degrees = 90.0
@@ -695,16 +744,48 @@ class TestWaveMap(unittest.TestCase):
         return wmap, source
 
     def test_first_band_blocking_must_persist_before_dropping_wave(self):
+        # This source renders at full strength (established), so the
+        # longer established confirm applies: at the plain 6 s window
+        # the wave is still held unblocked, not dropped.
         wmap, _source = self._blocked_map()
 
-        wmap._build_geometry(2.0)
-        self.assertTrue(wmap.wave_bands)
-        wmap._build_geometry(2.0)
-        self.assertTrue(wmap.wave_bands)
+        for _ in range(3):
+            wmap._build_geometry(2.0)
+            self.assertTrue(wmap.wave_bands)
+            self.assertFalse(
+                any(band.get("_ghost") for band in wmap.wave_bands)
+            )
 
-        wmap._build_geometry(2.0)
-        self.assertEqual(wmap.wave_bands, [])
+        for _ in range(13):
+            wmap._build_geometry(2.0)
+
+        # Confirmed blocking stops the emitted bands, but the ones
+        # already drawn fade out as ghosts instead of vanishing in
+        # the tick the confirm expires.
+        self.assertTrue(wmap.wave_bands)
+        self.assertTrue(
+            all(band.get("_ghost") for band in wmap.wave_bands)
+        )
         self.assertGreater(wmap.blocked_source_count, 0)
+
+        for _ in range(16):
+            wmap._build_geometry(2.0)
+
+        self.assertEqual(wmap.wave_bands, [])
+
+    def test_weak_source_first_band_blocking_confirms_at_plain_window(self):
+        # A barely-rendering source gets only the plain confirm: at
+        # 6 s its bands are already gone (ghosts only).
+        wmap, source = self._blocked_map()
+        source["render_strength"] = 0.1
+
+        for _ in range(3):
+            wmap._build_geometry(2.0)
+
+        self.assertTrue(wmap.wave_bands)
+        self.assertTrue(
+            all(band.get("_ghost") for band in wmap.wave_bands)
+        )
 
     def test_transient_blocking_never_drops_wave(self):
         wmap, source = self._blocked_map()
@@ -723,12 +804,25 @@ class TestWaveMap(unittest.TestCase):
         spacing = wmap._band_spacing()
         wmap.blocking_cells = [(3000.0, 0.3 * spacing, 0.0)]
 
-        for _ in range(4):
+        # Established source: the longer confirm holds the unblocked
+        # geometry for 30 s of builds before suppression.
+        for _ in range(16):
+            wmap._build_geometry(2.0)
+
+        # No band is emitted any more; what remains only fades out.
+        self.assertTrue(
+            all(band.get("_ghost") for band in wmap.wave_bands)
+        )
+        self.assertTrue(
+            all(zone.get("_ghost") for zone in wmap.rotor_zones)
+        )
+        self.assertGreater(wmap.blocked_source_count, 0)
+
+        for _ in range(16):
             wmap._build_geometry(2.0)
 
         self.assertEqual(wmap.wave_bands, [])
         self.assertEqual(wmap.rotor_zones, [])
-        self.assertGreater(wmap.blocked_source_count, 0)
         self.assertAlmostEqual(
             source["blocked_downwind_m"], 0.3 * spacing, places=3
         )
@@ -747,6 +841,289 @@ class TestWaveMap(unittest.TestCase):
         self.assertEqual(wmap.rotor_zones, [])
         self.assertAlmostEqual(
             source["blocked_downwind_m"], 1.5 * spacing, places=3
+        )
+
+    def _first_band(self, wmap, spacing):
+        return next(
+            (
+                band
+                for band in wmap.wave_bands
+                if band["kind"] == "Lift"
+                and abs(band["center_east_m"] - spacing) < 0.01
+            ),
+            None,
+        )
+
+    def test_blocker_beyond_first_band_leaves_it_at_full_strength(self):
+        # A blocker in the gap truncates the train beyond it (those
+        # bands fade out as ghosts), but the valid band before it is
+        # not faded for a far-downwind blocker: the pilot flying to
+        # the first lift band must find it still there.
+        wmap, _source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = [(3000.0, 1.5 * spacing, 0.0)]
+
+        for _ in range(30):
+            wmap._build_geometry(2.0)
+
+        band = self._first_band(wmap, spacing)
+        self.assertIsNotNone(band)
+        self.assertAlmostEqual(band["strength"], 1.0)
+        self.assertIsNone(
+            self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        )
+
+    def test_unblocking_fades_far_bands_back_in(self):
+        wmap, _source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = [(3000.0, 1.5 * spacing, 0.0)]
+
+        for _ in range(6):
+            wmap._build_geometry(2.0)
+
+        # The first band was never faded by the downstream blocker.
+        self.assertAlmostEqual(
+            self._first_band(wmap, spacing)["strength"], 1.0
+        )
+        self.assertIsNone(
+            self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        )
+
+        wmap.blocking_cells = []
+        wmap._build_geometry(0.25)
+        far = self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        self.assertIsNotNone(far)
+        # Returning, but faded in rather than popped to full.
+        self.assertLess(far["strength"], 0.2)
+
+        for _ in range(100):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)[
+                "strength"
+            ],
+            0.72,
+            delta=0.002,
+        )
+
+    def test_geometry_wind_bearing_eases_toward_sampled_wind(self):
+        # Band centres are laid out along the smoothed geometry wind,
+        # so a sampled direction jump cannot teleport the zones in
+        # one tick (the spacing already eased this way).
+        wmap = self._map_with_wind()
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        source = wmap._new_source(self._candidate())
+        source["state"] = "active"
+        source["render_strength"] = 1.0
+        wmap.regional_sources = [source]
+        wmap.blocking_cells = []
+        wmap.blocking_sorted = True
+
+        wmap._build_geometry(0.25)
+        spacing = wmap.band_spacing_m
+        band = wmap.wave_bands[0]
+        self.assertEqual(band["kind"], "Lift")
+        self.assertAlmostEqual(band["center_east_m"], spacing, places=3)
+
+        wmap.wind_to_bearing_degrees = 180.0
+        wmap._build_geometry(0.25)
+        band = wmap.wave_bands[0]
+        # Still laid out essentially east (the old bearing), not
+        # teleported south along the newly sampled wind.
+        self.assertGreater(band["center_east_m"], 0.9 * spacing)
+        self.assertLess(abs(band["center_north_m"]), 0.2 * spacing)
+
+        for _ in range(400):
+            wmap._build_geometry(0.25)
+
+        band = wmap.wave_bands[0]
+        self.assertLess(band["center_north_m"], -0.9 * spacing)
+
+    def test_band_strength_glides_to_new_target(self):
+        # A target strength that steps in one tick (a reinforcement
+        # contribution toggling, a source strength change) must not
+        # step the emitted band strength with it.
+        wmap, source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = []
+        wmap._build_geometry(0.25)
+        self.assertAlmostEqual(
+            self._first_band(wmap, spacing)["strength"], 1.0
+        )
+
+        source["render_strength"] = 0.5
+        wmap._build_geometry(0.25)
+        strength = self._first_band(wmap, spacing)["strength"]
+        self.assertLess(strength, 1.0)
+        self.assertGreater(strength, 0.9)
+
+        for _ in range(200):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            self._first_band(wmap, spacing)["strength"], 0.5, delta=0.002
+        )
+
+    def test_band_strength_rises_faster_than_it_falls(self):
+        # Appearance is deliberately quicker than disappearance: a
+        # rising target eases over the short rise transition, a
+        # falling one over the full band transition.
+        wmap, source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = []
+        wmap._build_geometry(0.25)
+
+        source["render_strength"] = 0.5
+
+        for _ in range(200):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            self._first_band(wmap, spacing)["strength"], 0.5, delta=0.002
+        )
+
+        source["render_strength"] = 1.0
+        wmap._build_geometry(2.0)
+        strength = self._first_band(wmap, spacing)["strength"]
+        # Rise alpha over 2 s is ~0.49 (vs. ~0.22 falling): most of
+        # the gap closes in one step, without snapping to full.
+        self.assertGreater(strength, 0.70)
+        self.assertLess(strength, 0.80)
+
+        for _ in range(100):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            self._first_band(wmap, spacing)["strength"], 1.0, delta=0.002
+        )
+
+    def test_new_bands_fade_in_over_the_short_window(self):
+        # Zones with no predecessor grow in over the short fade-in
+        # window (not the 12 s ghost fade-out): after 2 s of builds
+        # they are already well past the old window's level.
+        wmap, source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = []
+        wmap.regional_sources = []
+        wmap._build_geometry(0.25)
+        self.assertEqual(wmap.wave_bands, [])
+
+        wmap.regional_sources = [source]
+
+        for _ in range(8):
+            wmap._build_geometry(0.25)
+
+        band = self._first_band(wmap, spacing)
+        self.assertIsNotNone(band)
+        # Well past what the old 12 s fade-in window would show here
+        # (~0.04), without having snapped to full.
+        self.assertGreater(band["strength"], 0.15)
+        self.assertLess(band["strength"], 1.0)
+
+        for _ in range(100):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            self._first_band(wmap, spacing)["strength"], 1.0, delta=0.002
+        )
+
+    def test_merged_band_centre_glides_when_winners_flip(self):
+        # Two overlapping trains merge into one band at the stronger
+        # train's centre. When their strengths cross (one fading, one
+        # promoting), the merged centre must glide between them, not
+        # teleport in the tick the winner flips.
+        wmap = self._map_with_wind()
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        first = wmap._new_source(self._candidate(east_m=0.0))
+        second = wmap._new_source(self._candidate(east_m=1500.0))
+        first["state"] = second["state"] = "active"
+        first["render_strength"] = 1.0
+        second["render_strength"] = 0.9
+        wmap.regional_sources = [first, second]
+        wmap.blocking_cells = []
+        wmap.blocking_sorted = True
+
+        def first_lift_east():
+            return min(
+                band["center_east_m"]
+                for band in wmap.wave_bands
+                if band["kind"] == "Lift"
+            )
+
+        wmap._build_geometry(0.25)
+        before = first_lift_east()
+
+        first["render_strength"] = 0.9
+        second["render_strength"] = 1.0
+        wmap._build_geometry(0.25)
+        after_one_tick = first_lift_east()
+
+        self.assertGreater(after_one_tick, before)
+        self.assertLess(after_one_tick, before + 300.0)
+
+        for _ in range(200):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            first_lift_east(), before + 1500.0, delta=5.0
+        )
+
+    def test_blocking_onset_fades_far_bands_as_ghosts(self):
+        # A blocker appearing beyond the first band cuts the far
+        # bands from the rebuilt geometry at once; the emitted ones
+        # must fade out in place instead of vanishing in that tick.
+        wmap, _source = self._blocked_map()
+        spacing = wmap._band_spacing()
+        wmap.blocking_cells = []
+        wmap._build_geometry(0.25)
+        wmap._build_geometry(0.25)
+        far_before = self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        self.assertIsNotNone(far_before)
+
+        wmap.blocking_cells = [(3000.0, 2.5 * spacing, 0.0)]
+        wmap._build_geometry(0.25)
+        far_ghost = self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        self.assertIsNotNone(far_ghost)
+        self.assertTrue(far_ghost.get("_ghost"))
+        self.assertLess(far_ghost["strength"], far_before["strength"])
+        self.assertGreater(far_ghost["strength"], 0.9 * far_before["strength"])
+
+        # The stronger ghost takes longer than the plain fade to go.
+        for _ in range(120):
+            wmap._build_geometry(0.25)
+
+        self.assertIsNone(
+            self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
+        )
+        self.assertIsNotNone(
+            self._band_at(wmap, wmap.wave_bands, "Lift", spacing)
+        )
+
+    def test_band_half_length_glides_to_new_measurement(self):
+        # A re-detected ridge hands its source a new half-length
+        # (e.g. the scan-edge truncation flip between the measured
+        # span and the maximum); the band ends must glide there.
+        wmap, source = self._blocked_map()
+        wmap.blocking_cells = []
+        source["half_length_m"] = 8000.0
+        wmap._build_geometry(0.25)
+        self.assertAlmostEqual(
+            wmap.wave_bands[0]["half_length_m"], 8000.0
+        )
+
+        source["half_length_m"] = 1500.0
+        wmap._build_geometry(0.25)
+        self.assertLess(wmap.wave_bands[0]["half_length_m"], 8000.0)
+        self.assertGreater(wmap.wave_bands[0]["half_length_m"], 7000.0)
+
+        for _ in range(300):
+            wmap._build_geometry(0.25)
+
+        self.assertAlmostEqual(
+            wmap.wave_bands[0]["half_length_m"], 1500.0, delta=2.0
         )
 
     def test_downwind_crest_breaks_upwind_train(self):
@@ -873,8 +1250,12 @@ class TestWaveMap(unittest.TestCase):
         self.assertAlmostEqual(rotor["strength"], 0.92, places=6)
 
         # Re-forcing never exceeds the single-ridge strength envelope.
+        # (Emitted strengths ease toward their targets, so settle.)
         downwind["render_strength"] = 0.5
-        wmap._build_geometry(2.0)
+
+        for _ in range(30):
+            wmap._build_geometry(2.0)
+
         band = self._band_at(wmap, wmap.wave_bands, "Lift", 3.0 * spacing)
         self.assertIsNotNone(band)
         self.assertAlmostEqual(band["strength"], 1.0, places=6)
@@ -934,6 +1315,13 @@ class TestWaveMap(unittest.TestCase):
         wmap.blocking_cells = [(3000.0, 0.5 * spacing, 0.0)]
 
         for _ in range(4):
+            wmap._build_geometry(2.0)
+
+        # The upwind source is established (render 1.0), so its
+        # first-band confirm holds the unblocked geometry for 30 s;
+        # settle past it (and past the merged band's strength easing
+        # down to the downstream-only value) before asserting either.
+        for _ in range(60):
             wmap._build_geometry(2.0)
 
         self.assertAlmostEqual(
@@ -1073,7 +1461,9 @@ class TestWaveMap(unittest.TestCase):
         self.assertEqual(strong["state"], "active")
         self.assertEqual(weak["state"], "fading")
         self.assertTrue(weak["removing"])
-        self.assertNotIn("faded_from", weak)
+        # Revivable: if the keeper later dies, the loser can resume
+        # instead of the ridge re-promoting from candidate.
+        self.assertEqual(weak["faded_from"], "active")
         self.assertEqual(far["state"], "active")
 
 
@@ -1103,6 +1493,114 @@ class TestWaveMap(unittest.TestCase):
         wmap._miss_source(source, 1000.0)
         self.assertEqual(source["state"], "fading")
         self.assertEqual(source["faded_from"], "candidate")
+
+    def test_active_source_outside_scan_coasts_through_missed_detections(self):
+        # A crest outside the scanned window cannot be detected, so
+        # it must not accumulate misses: an established wave far
+        # upwind (glider riding its far bands) coasts instead of
+        # fading under the pilot. Candidates still miss normally.
+        wmap = self._map_with_wind()
+        wmap.regional_bounds = (-20, 20, -20, 20)
+
+        source = wmap._new_source(self._candidate(east_m=30000.0))
+        source["state"] = "active"
+        source["confidence"] = 1.0
+        wmap.regional_sources = [source]
+
+        wmap._update_sources([], 10.0)
+
+        self.assertEqual(source["state"], "active")
+        self.assertFalse(source["removing"])
+        self.assertEqual(source["missing_seconds"], 0.0)
+        self.assertAlmostEqual(source["confidence"], 1.0)
+
+        inside = wmap._new_source(self._candidate(east_m=0.0))
+        inside["state"] = "active"
+        inside["confidence"] = 1.0
+        wmap.regional_sources = [inside]
+
+        wmap._update_sources([], 10.0)
+
+        self.assertEqual(inside["missing_seconds"], 10.0)
+        self.assertAlmostEqual(inside["confidence"], 0.6)
+        self.assertEqual(inside["state"], "active")
+
+        candidate = wmap._new_source(self._candidate(east_m=30000.0))
+        candidate["confidence"] = 1.0
+        wmap.regional_sources = [candidate]
+
+        wmap._update_sources([], 10.0)
+
+        self.assertEqual(candidate["missing_seconds"], 10.0)
+
+    def test_established_source_holds_through_long_ineligible_stretch(self):
+        # With the environment gate open, an established source at
+        # full render holds through ineligible stretches far longer
+        # than the base grace; with the gate closed only the base
+        # grace applies, so storms still shut it down promptly.
+        wmap = self._map_with_wind()
+        wmap.environment_eligible = True
+
+        def established_source():
+            source = wmap._new_source(self._candidate())
+            source["state"] = "active"
+            source["render_strength"] = 1.0
+            source["wind_eligible"] = False
+            return source
+
+        source = established_source()
+        wmap.regional_sources = [source]
+
+        for _ in range(80):  # 20 s > base grace of 15 s
+            wmap._update_render_strengths(0.25)
+
+        self.assertAlmostEqual(source["render_strength"], 1.0)
+
+        for _ in range(400):  # 120 s total: past the extended grace
+            wmap._update_render_strengths(0.25)
+
+        self.assertLess(source["render_strength"], 0.75)
+        self.assertGreater(source["render_strength"], 0.0)
+
+        wmap.environment_eligible = False
+        storm_source = established_source()
+        wmap.regional_sources = [storm_source]
+
+        for _ in range(80):  # 20 s: base grace + 5 s of fade
+            wmap._update_render_strengths(0.25)
+
+        self.assertLess(storm_source["render_strength"], 0.9)
+
+    def test_matching_falls_back_to_crest_line_when_bearing_disagrees(self):
+        # The bearing estimate jumps when a wind veer re-partitions
+        # crest lines or the scan clips a different ridge segment.
+        # A cross/along match on the same crest line is still the
+        # same ridge: prefer bearing agreement, but fall back to it
+        # instead of missing an established source outright.
+        wmap = self._map_with_wind()
+        source = wmap._new_source(self._candidate())
+
+        def offset_candidate(east_m, bearing_degrees):
+            candidate = self._candidate()
+            candidate["bearing_degrees"] = bearing_degrees
+            candidate["longitude"] = 11.0 + east_m / (
+                111320.0 * math.cos(math.radians(47.0))
+            )
+            return candidate
+
+        misaligned = offset_candidate(100.0, 60.0)
+        aligned = offset_candidate(500.0, 10.0)
+
+        self.assertIs(
+            wmap._nearest_matching_candidate(source, [misaligned], set()),
+            misaligned,
+        )
+        self.assertIs(
+            wmap._nearest_matching_candidate(
+                source, [misaligned, aligned], set()
+            ),
+            aligned,
+        )
 
     def test_candidate_overlapping_active_source_creates_nothing(self):
         wmap = self._map_with_wind()

@@ -122,6 +122,26 @@ THERMAL_CANDIDATE_RETENTION_MARGIN_M = 1200.0
 # one tick while the glider can still see it. Lifecycle decay and the
 # environment gate still apply on top of the fade.
 THERMAL_CANDIDATE_FADE_SECONDS = 12.0
+# The environment gate (rain on the airframe, overcast, missing weather
+# or sun data) used to flip every candidate's status in one tick, so a
+# single 1 s weather sample vanishing and returning thermals at full
+# strength. A rejection now has to persist for the confirm window, and
+# the shared environment factor then eases to zero (and back) over the
+# fade instead: thermals die and return over seconds, not in a tick.
+# The status only reads "Rejected" once the factor has reached zero.
+THERMAL_ENVIRONMENT_CONFIRM_SECONDS = 4.0
+THERMAL_ENVIRONMENT_FADE_SECONDS = 12.0
+# Placement quality (cloud shade, cloud vigour) is re-measured every few
+# seconds from radar samples that arrive and expire; easing the applied
+# value toward the measured target (see `_update_drifted_positions`)
+# stops one shade sample from cutting a thermal's strength in a step.
+THERMAL_PLACEMENT_TRANSITION_SECONDS = 10.0
+# Core/sink radii and the thermal top are likewise re-measured at every
+# cloud re-derive (and the top at every weather sample for terrain
+# thermals). Carrying the old values over and easing toward the new
+# measurements stops a radius shrinking past the glider (lift flipping
+# to sink in a tick) or a ceiling dropping below it between re-derives.
+THERMAL_GEOMETRY_TRANSITION_SECONDS = 8.0
 
 CLOUD_RADAR_XPLANE_HOST = "127.0.0.1"
 CLOUD_RADAR_XPLANE_PORT = 49000
@@ -227,7 +247,11 @@ WAVE_REGIONAL_PROBES_PER_TICK = 6
 # A probe can miss while scenery is still loading. Retry the cell on the
 # next pass instead of writing it off as "no terrain" forever.
 WAVE_REGIONAL_PROBE_MAX_ATTEMPTS = 3
-WAVE_REGIONAL_RETENTION_M = 25000.0
+# How far a source's crest may be from the glider before it expires.
+# Must cover the whole train: six bands at the maximum spacing reach
+# 30 km downwind of the crest, so 25 km expired established sources
+# under a glider riding the far bands.
+WAVE_REGIONAL_RETENTION_M = 45000.0
 WAVE_MAX_SOURCES = 3
 # A crest is a line, so the same ridge keeps being the same source
 # however far the scanned window slides along it. Matching on centroid
@@ -251,8 +275,20 @@ WAVE_SOURCE_PROMOTION_CONFIDENCE = 0.75
 WAVE_SOURCE_PROMOTION_SECONDS = 12.0
 WAVE_SOURCE_CONFIDENCE_RISE_PER_SECOND = 0.12
 WAVE_SOURCE_CONFIDENCE_FALL_PER_SECOND = 0.04
-WAVE_SOURCE_MISSING_GRACE_SECONDS = 20.0
+# An established (active) source is sticky: detection churn (a wind
+# veer re-partitioning crest lines, the scan window sliding) must not
+# kill a wave the pilot is flying toward. Observable misses now have
+# to accumulate this long before fading begins, and misses while the
+# crest is outside the scanned window do not count at all (see
+# WaveMap._source_observable). Candidates still die on confidence.
+WAVE_SOURCE_MISSING_GRACE_SECONDS = 120.0
 WAVE_SOURCE_INELIGIBLE_GRACE_SECONDS = 15.0
+# On top of the base ineligible grace, an established source whose
+# environment gate is open gets this much extra hold per unit of its
+# current render strength (up to +90 s at full strength) before it
+# fades. A closed environment gate (storms, unsteady wind) keeps only
+# the base grace, so genuinely bad weather still shuts a wave down.
+WAVE_SOURCE_INELIGIBLE_ESTABLISHED_GRACE_SECONDS = 90.0
 WAVE_SOURCE_RENDER_FADE_OUT_SECONDS = 20.0
 WAVE_SOURCE_RENDER_FADE_IN_SECONDS = 8.0
 WAVE_SOURCE_RELOCATION_DISTANCE_M = 1500.0
@@ -280,6 +316,13 @@ WAVE_REPOSITION_GRACE_SECONDS = 60.0
 # full at the strong value.
 WAVE_MIN_CROSSWIND_MPS = 7.7
 WAVE_MIN_CROSSWIND_ANGLE_DEGREES = 60.0
+# Hysteresis for source wind eligibility: establishing eligibility
+# needs the values above, but an already-eligible source keeps it
+# until the wind falls to these lower values. Without the band, wind
+# samples oscillating around a threshold flap eligibility (and with
+# it the explainer's reason) every few seconds.
+WAVE_MIN_CROSSWIND_MPS_DROP = 6.2
+WAVE_MIN_CROSSWIND_ANGLE_DROP_DEGREES = 52.0
 WAVE_STRONG_CROSSWIND_MPS = 25.0
 WAVE_STRONG_RELIEF_M = 600.0
 WAVE_SPAN_STRENGTH_FLOOR = 0.6
@@ -309,6 +352,37 @@ WAVE_BAND_SPACING_MAX_M = 5000.0
 # otherwise teleport the far bands by kilometres in one tick. The spacing
 # used for geometry eases toward the wind-derived value over this time.
 WAVE_BAND_SPACING_TRANSITION_SECONDS = 8.0
+# Band centres sit downwind of the crest along the wind, so a wind
+# direction jump (a weather-region step, or the sampler switching
+# between the ridge reference, the ridge proxy and the aircraft wind)
+# would otherwise teleport every band in one tick. The bearing used
+# for geometry eases toward the sampled wind over this long, like the
+# spacing above; eligibility and detection keep the raw sampled wind.
+WAVE_GEOMETRY_WIND_TRANSITION_SECONDS = 8.0
+# Emitted bands/rotors are rebuilt from scratch each tick, so a discrete
+# switch (a merge winner flipping between two overlapping trains, a
+# blocker truncating the chain, a re-detected ridge handing a source a
+# new half-length or crest shape) used to teleport the zones under the
+# glider in one tick. The emitted geometry now eases toward each tick's
+# rebuilt targets over this transition (matched by kind and nearest
+# centre), new zones fade in and vanished zones fade out as ghosts over
+# WAVE_BAND_FADE_SECONDS. The first build snaps, like spacing and wind.
+WAVE_BAND_TRANSITION_SECONDS = 8.0
+WAVE_BAND_FADE_SECONDS = 12.0
+WAVE_BAND_MATCH_DISTANCE_M = 8000.0
+# Appearance is deliberately quicker than disappearance (the source
+# render fade is already τ=8 s in vs. τ=20 s out): new zones grow in
+# over this short window rather than the full ghost fade, and a rising
+# band strength eases over this transition while a falling one keeps
+# the slower WAVE_BAND_TRANSITION_SECONDS. Geometry easing stays
+# symmetric — position teleport protection must work both ways.
+WAVE_BAND_FADE_IN_SECONDS = 4.0
+WAVE_BAND_STRENGTH_RISE_SECONDS = 3.0
+# A vanished zone's ghost fade lengthens with its strength at
+# vanishing: a full-strength band ghosts out over fade + this much,
+# a faint one over about the plain fade. Killing an established wave
+# must take noticeably longer than killing a marginal one.
+WAVE_BAND_FADE_ESTABLISHED_SECONDS = 18.0
 WAVE_BAND_HALF_WIDTH_FRACTION = 0.44
 # Share of a lift/sink zone, along and across it, that has full strength.
 WAVE_ZONE_CORE_ALONG_FRACTION = 0.5
@@ -332,6 +406,17 @@ WAVE_BLOCKING_ABOVE_CREST_M = 150.0
 # before the wave is dropped. New terrain appears while the regional scan
 # slides, and a single cell used to delete the whole wave instantly.
 WAVE_BLOCKING_CONFIRM_SECONDS = 6.0
+# An established source (rendering at a substantial share) gets this
+# longer first-band confirm: its blocking cell may only have been
+# probed late, while the pilot was already flying into this wave, and
+# a wave being flown toward must not be withdrawn on a few seconds of
+# evidence. Bands beyond a blocker are cut from the rebuilt geometry
+# but fade out in place as ghosts; bands before the blocker are valid
+# wave and are not faded for a far-downwind blocker.
+WAVE_BLOCKING_CONFIRM_SECONDS_ESTABLISHED = 30.0
+# Margin around the scanned window within which an active source's
+# crest still counts as observable for detection-miss purposes.
+WAVE_SOURCE_OBSERVABLE_MARGIN_M = 2000.0
 WAVE_DETECTION_WIND_CHANGE_DEGREES = 15.0
 WAVE_DETECTION_MIN_INTERVAL_SECONDS = 10.0
 WAVE_DETECTION_MAX_ELAPSED_SECONDS = 10.0

@@ -64,6 +64,10 @@ from .constants import (
     CLOUD_THERMAL_STRONG_DEPTH_M,
     THERMAL_CANDIDATE_FADE_SECONDS,
     THERMAL_CANDIDATE_RETENTION_MARGIN_M,
+    THERMAL_ENVIRONMENT_CONFIRM_SECONDS,
+    THERMAL_ENVIRONMENT_FADE_SECONDS,
+    THERMAL_GEOMETRY_TRANSITION_SECONDS,
+    THERMAL_PLACEMENT_TRANSITION_SECONDS,
     THERMAL_CORE_RADIUS_MAX_M,
     THERMAL_CORE_RADIUS_MIN_M,
     THERMAL_DRIFT_MAX_DISTANCE_M,
@@ -205,6 +209,14 @@ class ThermalMap:
         self._next_cloud_id = 0
         self._pulse_offsets = {}
         self._terrain_refresh_seconds = 0.0
+        # Shared environment-gate state (see `_apply_environment_gate`):
+        # None until the first tick, so the first verdict applies at
+        # once instead of fading in thermals nobody has seen yet.
+        self._environment_factor_value = None
+        self._environment_rejected = False
+        self._environment_rejected_status = None
+        self._environment_close_reason = None
+        self._environment_close_seconds = 0.0
 
     def update(
         self,
@@ -302,7 +314,7 @@ class ThermalMap:
                 ):
                     self._begin_candidate_fade(candidate)
 
-        self._apply_environment_gate(weather_state, settings)
+        self._apply_environment_gate(weather_state, settings, elapsed_seconds)
         self._advance_candidate_fades(elapsed_seconds)
         self._update_drifted_positions(
             east,
@@ -310,6 +322,7 @@ class ThermalMap:
             altitude_msl_m,
             weather_state,
             settings,
+            elapsed_seconds,
         )
 
         scanned = sum(
@@ -392,6 +405,27 @@ class ThermalMap:
             if old is not None:
                 candidate["fade_factor"] = old.get("fade_factor", 1.0)
                 candidate["fading"] = False
+                # The fresh dict carries the newly measured placement
+                # quality as its target; the applied value resumes from
+                # the old one and eases toward it in
+                # `_update_drifted_positions`, so a shade or vigour
+                # re-measurement cannot step the strength in one tick.
+                candidate["placement_quality"] = old.get(
+                    "placement_quality",
+                    candidate.get("placement_quality", 1.0),
+                )
+                # Same for the measured geometry: the fresh dict holds
+                # the new radii/top as targets, the applied values
+                # resume from the old ones and ease over in
+                # `_update_drifted_positions`.
+                for key in (
+                    "base_core_radius_m",
+                    "base_sink_ring_inner_radius_m",
+                    "base_sink_ring_outer_radius_m",
+                    "max_height_agl_m",
+                ):
+                    if key in old:
+                        candidate[key] = old[key]
 
         return selected
 
@@ -745,7 +779,9 @@ class ThermalMap:
                 weather,
                 cloud_radar,
             )
-            candidate["placement_quality"] = quality
+            # Only the target moves here; the applied quality eases
+            # toward it every tick in `_update_drifted_positions`.
+            candidate["placement_quality_target"] = quality
             candidate["placement_detail"] = detail
 
     def _shaded_quality(self, cell, quality, detail, weather, cloud_radar):
@@ -1703,6 +1739,13 @@ class ThermalMap:
             "base_sink_ring_outer_radius_m": geometry[
                 "sink_ring_outer_radius_m"
             ],
+            "base_core_radius_target_m": geometry["core_radius_m"],
+            "base_sink_ring_inner_target_m": geometry[
+                "sink_ring_inner_radius_m"
+            ],
+            "base_sink_ring_outer_target_m": geometry[
+                "sink_ring_outer_radius_m"
+            ],
             "core_radius_m": geometry["core_radius_m"],
             "sink_ring_inner_radius_m": geometry[
                 "sink_ring_inner_radius_m"
@@ -1711,10 +1754,14 @@ class ThermalMap:
                 "sink_ring_outer_radius_m"
             ],
             "max_height_agl_m": ceiling_agl_m,
+            "max_height_target_agl_m": ceiling_agl_m,
             "bell_lift_factor": 0.0,
             "sink_ring_factor": 0.0,
             "shape_intensity": 0.0,
             "placement_quality": (
+                vigour * settings.cloud_thermal_strength_multiplier
+            ),
+            "placement_quality_target": (
                 vigour * settings.cloud_thermal_strength_multiplier
             ),
             "placement_detail": (
@@ -1820,6 +1867,13 @@ class ThermalMap:
             "base_sink_ring_outer_radius_m": geometry[
                 "sink_ring_outer_radius_m"
             ],
+            "base_core_radius_target_m": geometry["core_radius_m"],
+            "base_sink_ring_inner_target_m": geometry[
+                "sink_ring_inner_radius_m"
+            ],
+            "base_sink_ring_outer_target_m": geometry[
+                "sink_ring_outer_radius_m"
+            ],
             "core_radius_m": geometry["core_radius_m"],
             "sink_ring_inner_radius_m": geometry[
                 "sink_ring_inner_radius_m"
@@ -1828,10 +1882,12 @@ class ThermalMap:
                 "sink_ring_outer_radius_m"
             ],
             "max_height_agl_m": ceiling_agl_m,
+            "max_height_target_agl_m": ceiling_agl_m,
             "bell_lift_factor": 0.0,
             "sink_ring_factor": 0.0,
             "shape_intensity": 0.0,
             "placement_quality": quality,
+            "placement_quality_target": quality,
             "placement_detail": detail,
             "surface_heat_factor": surface_factor,
             "surface_heat_detail": surface_detail,
@@ -2070,7 +2126,47 @@ class ThermalMap:
         ) / 0xFFFFFFFFFFFFFFFF
         return (fraction * 2.0) - 1.0
 
-    def _apply_environment_gate(self, weather, settings):
+    @staticmethod
+    def _move_toward(current, target, elapsed_seconds, transition_seconds):
+        """Move ``current`` toward ``target`` at a fixed rate (linear)."""
+        step = max(0.0, elapsed_seconds) / max(
+            0.001, transition_seconds
+        )
+        delta = target - current
+
+        if delta > step:
+            return current + step
+
+        if delta < -step:
+            return current - step
+
+        return target
+
+    @staticmethod
+    def _ease_toward_value(current, target, elapsed_seconds, transition_seconds):
+        """Move a measured quantity (metres) exponentially to target."""
+        alpha = 1.0 - math.exp(
+            -max(0.0, elapsed_seconds)
+            / max(0.001, transition_seconds)
+        )
+        return current + (target - current) * alpha
+
+    def _apply_environment_gate(self, weather, settings, elapsed_seconds=0.0):
+        """Apply the weather verdict without flashing every thermal.
+
+        The verdict itself is unchanged (see `_automatic_rejection`,
+        the sky factor and the heating factor), but it no longer
+        reaches the candidates in one tick. A rejection must persist
+        for THERMAL_ENVIRONMENT_CONFIRM_SECONDS (keyed on the reason,
+        like the wave gate) before it is confirmed, and the shared
+        environment factor then eases toward zero over
+        THERMAL_ENVIRONMENT_FADE_SECONDS; the status only reads
+        "Rejected" once the factor has reached zero, by which point
+        the force, the heat map and the datarefs already read ~0 and
+        nothing vanishes in a step. Reopening is immediate as a
+        verdict but eases back the same way. The first tick snaps to
+        the verdict: there is nothing visible to protect yet.
+        """
         status = None
         sky_factor = 1.0
         heating_factor = 1.0
@@ -2088,11 +2184,74 @@ class ThermalMap:
 
                 heating_factor = self._heating_factor(weather)
 
-        label = status or "Eligible"
+        proposed_factor = (
+            0.0 if status is not None else sky_factor * heating_factor
+        )
+
+        if self._environment_factor_value is None:
+            self._environment_factor_value = proposed_factor
+            self._environment_rejected = status is not None
+            self._environment_rejected_status = status
+        elif status is None:
+            self._environment_rejected = False
+            self._environment_rejected_status = None
+            self._environment_close_reason = None
+            self._environment_close_seconds = 0.0
+            self._environment_factor_value = self._move_toward(
+                self._environment_factor_value,
+                proposed_factor,
+                elapsed_seconds,
+                THERMAL_ENVIRONMENT_FADE_SECONDS,
+            )
+        elif self._environment_rejected:
+            self._environment_rejected_status = status
+            self._environment_factor_value = self._move_toward(
+                self._environment_factor_value,
+                0.0,
+                elapsed_seconds,
+                THERMAL_ENVIRONMENT_FADE_SECONDS,
+            )
+        else:
+            # Unconfirmed rejection: hold the last factor while the
+            # reason persists, keyed on the reason text (the texts are
+            # fixed strings carrying no values, unlike wave messages).
+            if self._environment_close_reason == status:
+                self._environment_close_seconds += max(
+                    0.0, elapsed_seconds
+                )
+            else:
+                self._environment_close_reason = status
+                self._environment_close_seconds = 0.0
+
+            if (
+                self._environment_close_seconds
+                >= THERMAL_ENVIRONMENT_CONFIRM_SECONDS
+            ):
+                self._environment_rejected = True
+                self._environment_rejected_status = status
+                self._environment_close_reason = None
+                self._environment_close_seconds = 0.0
+                self._environment_factor_value = self._move_toward(
+                    self._environment_factor_value,
+                    0.0,
+                    elapsed_seconds,
+                    THERMAL_ENVIRONMENT_FADE_SECONDS,
+                )
+
+        factor = self._environment_factor_value
+
+        if (
+            self._environment_rejected
+            and factor <= 0.0
+            and self._environment_rejected_status is not None
+        ):
+            label = self._environment_rejected_status
+        else:
+            label = "Eligible"
 
         for candidate in self.candidates:
             candidate["status"] = label
-            candidate["environment_factor"] = sky_factor * heating_factor
+            candidate["environment_factor"] = factor
 
     def _heating_factor(self, weather):
         """Thermal strength left after sun height and ground temperature.
@@ -2185,6 +2344,7 @@ class ThermalMap:
         altitude_msl_m,
         weather,
         settings,
+        elapsed_seconds=0.0,
     ):
         ceiling_agl_m = self._calculate_thermal_ceiling_agl(weather)
 
@@ -2192,11 +2352,50 @@ class ThermalMap:
             if candidate.get("cloud_sourced", False):
                 self._refresh_cloud_lifecycle(candidate)
 
+            # Ease the applied placement quality toward the latest
+            # measurement (shade refresh, cloud re-derive) so a radar
+            # sample arriving or expiring cannot step the strength.
+            candidate["placement_quality"] = self._move_toward(
+                float(candidate.get("placement_quality", 1.0)),
+                float(
+                    candidate.get(
+                        "placement_quality_target",
+                        candidate.get("placement_quality", 1.0),
+                    )
+                ),
+                elapsed_seconds,
+                THERMAL_PLACEMENT_TRANSITION_SECONDS,
+            )
+
             # A cloud-marked thermal tops out at the top of its own
             # cloud, which the radar measured per cell; the region-wide
-            # estimate must not overwrite it.
+            # estimate must not overwrite it. For terrain thermals the
+            # region-wide ceiling is the target instead. Either way the
+            # applied radii and top ease toward their targets, so a
+            # re-measurement cannot shrink the core past the glider or
+            # drop the top below it in one tick.
             if not candidate.get("cloud_sourced", False):
-                candidate["max_height_agl_m"] = ceiling_agl_m
+                candidate["max_height_target_agl_m"] = ceiling_agl_m
+
+            for actual_key, target_key in (
+                ("base_core_radius_m", "base_core_radius_target_m"),
+                (
+                    "base_sink_ring_inner_radius_m",
+                    "base_sink_ring_inner_target_m",
+                ),
+                (
+                    "base_sink_ring_outer_radius_m",
+                    "base_sink_ring_outer_target_m",
+                ),
+                ("max_height_agl_m", "max_height_target_agl_m"),
+            ):
+                if actual_key in candidate:
+                    candidate[actual_key] = self._ease_toward_value(
+                        float(candidate[actual_key]),
+                        float(candidate.get(target_key, candidate[actual_key])),
+                        elapsed_seconds,
+                        THERMAL_GEOMETRY_TRANSITION_SECONDS,
+                    )
 
             drift_east, drift_north, distance, height = (
                 self._drift_offset(

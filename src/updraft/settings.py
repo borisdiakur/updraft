@@ -38,7 +38,6 @@ class Settings:
     wave_force_per_mps_n: float = 290.0
     wave_force_maximum_normal_n: float = 1800.0
     wave_force_normal_ramp_n_per_second: float = 500.0
-    wave_force_gate_close_ramp_n_per_second: float = 4000.0
     wave_rotor_enabled: bool = True
     wave_rotor_strength_fraction: float = 0.40
     wave_rotor_turbulence: float = 0.50
@@ -195,12 +194,6 @@ class Settings:
             900.0,
             100.0,
             10000.0,
-        )
-        self.wave_force_gate_close_ramp_n_per_second = self.clamp_float(
-            self.wave_force_gate_close_ramp_n_per_second,
-            4000.0,
-            500.0,
-            20000.0,
         )
         self.wave_rotor_enabled = bool(self.wave_rotor_enabled)
         self.wave_rotor_strength_fraction = self.clamp_float(

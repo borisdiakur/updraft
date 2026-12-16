@@ -284,7 +284,7 @@ class ForceBackend:
 
         if not settings.wave_force_enabled:
             self.ramp_wave_zero(
-                settings.wave_force_gate_close_ramp_n_per_second,
+                settings.wave_force_normal_ramp_n_per_second,
                 elapsed_seconds,
             )
             self.wave_gate_open = False
@@ -292,28 +292,28 @@ class ForceBackend:
             self.wave_active_strength_mps = 0.0
             return "Wave force is off."
 
-        gate_open = bool(
+        # No hard environment gate here. WaveMap already folds the
+        # environment verdict into each source's render strength (a
+        # confirm window, an ineligible grace, then a fade), and the
+        # emitted bands carry that fade, so a force computed from the
+        # bands decays with them. Gating again here ramped the force
+        # to zero at the separate gate-close rate in well under a
+        # second while the map still showed the wave fading: lift
+        # vanished under the glider in one step. Keep the flag for
+        # diagnostics only.
+        self.wave_gate_open = bool(
             wave_map is not None
             and wave_map.environment_eligible
         )
-        self.wave_gate_open = gate_open
 
-        if not gate_open:
+        if wave_map is None:
             self.ramp_wave_zero(
-                settings.wave_force_gate_close_ramp_n_per_second,
+                settings.wave_force_normal_ramp_n_per_second,
                 elapsed_seconds,
             )
             self.wave_active_zone_kind = "None"
             self.wave_active_strength_mps = 0.0
-            gate_reason = (
-                wave_map.environment_message
-                if wave_map is not None
-                else "wave map unavailable"
-            )
-            return (
-                "Wave force gate closed: "
-                f"{gate_reason}. Ramping to zero."
-            )
+            return "Wave map unavailable. Ramping to zero."
 
         altitude_factor = getattr(wave_map, "altitude_factor", 1.0)
 

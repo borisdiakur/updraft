@@ -42,25 +42,39 @@ An X-Plane 12 plugin for glider soaring assistance, modeling convective thermals
        ├── __init__.py
        ├── aircraft_state.py
        ├── cloud_radar.py
+       ├── clouds/
+       │   ├── lenticular_<shape>.obj / .pss
+       │   ├── lenticular_<shape>_second.obj / .pss
+       │   └── lenticular_particle.png
        ├── constants.py
-       ├── diagnostic_log.py
+       ├── explain.py
        ├── force_backend.py
        ├── lenticular_clouds.py
-       ├── lenticular_particle.obj
-       ├── lenticular_particle.png
-       ├── lenticular_particle.pss
-       ├── lenticular_particle_second.obj
-       ├── lenticular_particle_second.pss
+       ├── lift_map.py
        ├── settings.py
        ├── settings_store.py
        ├── solar.py
        ├── terrain_state.py
+       ├── thermal_datarefs.py
        ├── thermal_map.py
        ├── ui.py
        ├── wave_map.py
        └── weather_state.py
    ```
+
+   Under `clouds/`, `<shape>` is one of `chain`, `cluster`, `comma`, `fragments`, `lump`, `pair`, `particle`, `ragged`, `satellite`, `stagger`, or `tandem` — 45 files in total.
 3. Launch X-Plane 12 (or click **Plugins → XPPython3 → Reload Scripts** if X-Plane is already running).
+
+---
+
+## Updating
+
+To update an existing installation, delete the old files first — copying over them leaves removed files behind, and a leftover entry point would still be loaded as a plugin:
+
+1. Delete `PI_Updraft.py` (or `PI_SoaringTools.py`, from older versions) and the `updraft/` folder in `PythonPlugins/`.
+2. Copy the new `PI_Updraft.py` and `updraft/` folder as described under Installation above, then launch X-Plane or reload scripts.
+
+Your settings are kept either way: `Updraft_settings.json` is in `PythonPlugins/`, outside both.
 
 ---
 
@@ -81,7 +95,7 @@ An X-Plane 12 plugin for glider soaring assistance, modeling convective thermals
 - **`Cloud radar: no RADR replies yet` in Settings**:
   Verify X-Plane's UDP receive port is `49000` in **Settings → Network** and that `127.0.0.1:49000` is not blocked.
 - **Lenticular clouds do not load**:
-  Verify `lenticular_particle.obj`, `lenticular_particle_second.obj`, their `.pss` files, and `lenticular_particle.png` are inside `<X-Plane 12>/Resources/plugins/PythonPlugins/updraft/`.
+  Verify the `lenticular_*.obj` and `.pss` files (including the `*_second` companions) and `lenticular_particle.png` are inside `<X-Plane 12>/Resources/plugins/PythonPlugins/updraft/clouds/`.
 
 ---
 

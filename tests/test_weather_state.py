@@ -163,21 +163,41 @@ class TestWaveWindHistory(unittest.TestCase):
             1.0,
         )
 
-    def test_weather_reload_restarts_the_window(self):
+    def test_single_weather_jump_is_kept_as_an_outlier(self):
+        # One jumped sample does not restart the window: the gate's
+        # robust spread trims it, and wiping the window on every
+        # glitch would keep a wave from ever establishing at the
+        # 1 Hz sampling some weather queries produce.
         self.record(speed=10.0)
         self.record(speed=20.0)
+
+        self.assertEqual(len(self.state.wave_wind_history), 2)
+
+    def test_sustained_weather_step_restarts_the_window(self):
+        # Two samples in a row away from the last settled wind are a
+        # new regime (weather reload), not an outlier.
+        self.record(speed=10.0)
+        self.record(speed=20.0)
+        self.record(speed=21.0)
 
         self.assertEqual(len(self.state.wave_wind_history), 1)
         self.assertAlmostEqual(
             self.state.wave_wind_history[0]["wind_speed_mps"],
-            20.0,
+            21.0,
         )
 
-    def test_direction_reload_restarts_the_window(self):
+    def test_weather_spike_returning_to_baseline_keeps_window(self):
+        self.record(speed=10.0)
+        self.record(speed=20.0)
+        self.record(speed=10.0)
+
+        self.assertEqual(len(self.state.wave_wind_history), 3)
+
+    def test_single_direction_jump_is_kept_as_an_outlier(self):
         self.record(direction=270.0)
         self.record(direction=330.0)
 
-        self.assertEqual(len(self.state.wave_wind_history), 1)
+        self.assertEqual(len(self.state.wave_wind_history), 2)
 
     def test_gradual_change_is_kept(self):
         self.record(speed=10.0, direction=270.0)
