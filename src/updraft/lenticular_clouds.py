@@ -8,13 +8,14 @@ from XPPython3 import xp
 
 from .constants import (
     LENTICULAR_CLOUD_NAMES,
-    LENTICULAR_CREATE_MIN_SOURCE_STRENGTH,
     LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M,
+    LENTICULAR_FULL_ALTITUDE_MIN_SOURCE_STRENGTH,
     LENTICULAR_INSPECTION_ALTITUDE_STEP_M,
     LENTICULAR_INSPECTION_BASE_OFFSET_M,
     LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
     LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M,
     LENTICULAR_REMOVE_MIN_SOURCE_STRENGTH,
+    LENTICULAR_SUNK_BELOW_CREST_M,
     WAVE_ALTITUDE_TOP_FADE_START_MSL_M,
 )
 
@@ -96,16 +97,40 @@ class LenticularCloudRenderer:
 
         eligible_sources = self._eligible_sources(wave_map)
         active_keys = set()
+        # Follow the smoothed geometry wind the bands are laid out
+        # along, so clouds glide with the wave instead of teleporting
+        # on raw wind-sample jumps (WaveMap stubs fall back to raw).
         wind_to_bearing_degrees = wave_map.wind_to_bearing_degrees
+        geometry_bearing = getattr(
+            wave_map, "_geometry_wind_bearing", None
+        )
+
+        if callable(geometry_bearing):
+            smoothed_bearing = geometry_bearing()
+
+            if smoothed_bearing is not None:
+                wind_to_bearing_degrees = smoothed_bearing
+
         first_distance_m, second_distance_m = (
             wave_map.lenticular_distances()
         )
+        # One cloud level for every source this update (the highest
+        # suitable layer), so simultaneous waves never show clouds at
+        # a scatter of per-source altitudes.
+        cloud_level_msl_m = self._cloud_level(weather, eligible_sources)
 
         for source in eligible_sources:
             source_id = source["source_id"]
             crest_elevation_msl_m = source.get("crest_elevation_msl_m")
 
             if crest_elevation_msl_m is None:
+                continue
+
+            cloud_altitude_msl_m = self._rendered_altitude(
+                source, cloud_level_msl_m
+            )
+
+            if cloud_altitude_msl_m is None:
                 continue
 
             source_wind_bearing = wind_to_bearing_degrees
@@ -119,11 +144,6 @@ class LenticularCloudRenderer:
 
             source["last_render_wind_to_bearing_degrees"] = (
                 source_wind_bearing
-            )
-
-            cloud_altitude_msl_m = self._cloud_altitude(
-                float(crest_elevation_msl_m),
-                weather,
             )
 
             for cloud_index, distance_m in (
@@ -143,12 +163,6 @@ class LenticularCloudRenderer:
                 instance = self.instances.get(key)
 
                 if instance is None:
-                    if (
-                        source.get("render_strength", 0.0)
-                        < LENTICULAR_CREATE_MIN_SOURCE_STRENGTH
-                    ):
-                        continue
-
                     instance = self._create_instance(
                         source_id,
                         cloud_index,
@@ -189,8 +203,15 @@ class LenticularCloudRenderer:
                 2: second_distance_m,
             }
 
+            rendered_altitude_msl_m = (
+                self._rendered_altitude(source, cloud_level_msl_m)
+                if source is not None
+                else None
+            )
+
             if (
                 source is not None
+                and rendered_altitude_msl_m is not None
                 and source.get("render_strength", 0.0)
                 > LENTICULAR_REMOVE_MIN_SOURCE_STRENGTH
                 and cloud_distances_m.get(
@@ -198,6 +219,22 @@ class LenticularCloudRenderer:
                 )
                 < source.get("blocked_downwind_m", float("inf"))
             ):
+                # Keep fading with the wave instead of freezing at
+                # full presence until an instant removal.
+                bearing = source.get(
+                    "last_render_wind_to_bearing_degrees",
+                    wind_to_bearing_degrees,
+                )
+
+                if bearing is not None and cloud_index in cloud_distances_m:
+                    self._position_cloud(
+                        self.instances[key],
+                        source,
+                        bearing,
+                        cloud_distances_m[cloud_index],
+                        rendered_altitude_msl_m,
+                    )
+
                 continue
 
             xp.destroyInstance(self.instances[key])
@@ -333,18 +370,38 @@ class LenticularCloudRenderer:
     def _shapes_for(self, source_id):
         """The source's two shapes, picked on first use.
 
-        The second cloud never has the same shape as the first.
+        The second cloud never has the same shape as the first, and
+        no shape repeats across simultaneously live sources either:
+        two identical pairs at different ridges read as duplicates
+        of one cloud, not as two waves' clouds.
         """
         shapes = self.source_shapes.get(source_id)
 
         if shapes is None:
-            first = self.rng.choice(LENTICULAR_CLOUD_NAMES)
+            used = set()
+
+            for other_id, pair in self.source_shapes.items():
+                if other_id == source_id:
+                    continue
+
+                if any(
+                    existing_id == other_id
+                    for existing_id, _index in self.instances
+                ):
+                    used.update(pair)
+
+            pool = [
+                name
+                for name in LENTICULAR_CLOUD_NAMES
+                if name not in used
+            ]
+
+            if len(pool) < 2:
+                pool = list(LENTICULAR_CLOUD_NAMES)
+
+            first = self.rng.choice(pool)
             second = self.rng.choice(
-                [
-                    name
-                    for name in LENTICULAR_CLOUD_NAMES
-                    if name != first
-                ]
+                [name for name in pool if name != first]
             )
             shapes = (first, second)
             self.source_shapes[source_id] = shapes
@@ -407,18 +464,18 @@ class LenticularCloudRenderer:
             )
         ]
 
-    def _cloud_altitude(self, crest_elevation_msl_m, weather):
-        """Place the cloud in the highest suitable weather cloud layer.
+    def _cloud_level(self, weather, sources):
+        """The single cloud level for every source this update.
 
-        Lenticulars form in the moist layer, not at a fixed height above
-        the ridge. Using the top layer keeps every wave's clouds at one
-        height instead of splitting them over several cloud bases.
-        Without a suitable layer, use a default height.
+        Lenticulars form in the moist layer, not at a fixed height
+        above the ridge. The highest suitable layer (by midpoint,
+        cumulonimbus excluded) is the one level for all clouds, so
+        simultaneous waves never show at a scatter of per-source
+        altitudes; a source whose crest reaches within the minimum
+        height of that level gets no cloud rather than a lower one
+        (see `_rendered_altitude`). Without a suitable layer, one
+        shared default above the highest eligible crest.
         """
-        minimum = (
-            crest_elevation_msl_m
-            + LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M
-        )
         layers = []
 
         if weather is not None and weather.available:
@@ -428,16 +485,63 @@ class LenticularCloudRenderer:
 
                 middle = (layer["base_msl_m"] + layer["top_msl_m"]) / 2.0
 
-                if minimum <= middle <= WAVE_ALTITUDE_TOP_FADE_START_MSL_M:
+                if middle <= WAVE_ALTITUDE_TOP_FADE_START_MSL_M:
                     layers.append(middle)
 
         if layers:
             return max(layers)
 
-        return (
+        crests = [
+            float(source["crest_elevation_msl_m"])
+            for source in sources
+            if source.get("crest_elevation_msl_m") is not None
+        ]
+
+        if not crests:
+            return None
+
+        return max(crests) + LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M
+
+    def _rendered_altitude(self, source, cloud_level_msl_m):
+        """Altitude for a source's clouds at its current render strength.
+
+        Clouds fade with their wave by sinking: full level at or
+        above the full-altitude threshold, sinking toward under the
+        crest (hidden by the terrain) as render strength falls to
+        the removal threshold, so a dying wave's clouds descend and
+        vanish with it instead of staying at full presence and then
+        popping out. Returns None when the shared level is unusable
+        for this crest (too low above it, or no level at all).
+        """
+        if cloud_level_msl_m is None:
+            return None
+
+        crest_elevation_msl_m = source.get("crest_elevation_msl_m")
+
+        if crest_elevation_msl_m is None:
+            return None
+
+        crest_elevation_msl_m = float(crest_elevation_msl_m)
+
+        if cloud_level_msl_m < (
             crest_elevation_msl_m
-            + LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M
+            + LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M
+        ):
+            return None
+
+        sunk_msl_m = (
+            crest_elevation_msl_m - LENTICULAR_SUNK_BELOW_CREST_M
         )
+        factor = min(
+            1.0,
+            max(
+                0.0,
+                source.get("render_strength", 0.0)
+                / LENTICULAR_FULL_ALTITUDE_MIN_SOURCE_STRENGTH,
+            ),
+        )
+
+        return sunk_msl_m + (cloud_level_msl_m - sunk_msl_m) * factor
 
     def _source_by_id(self, sources, source_id):
         return next(

@@ -372,9 +372,10 @@ class TestExplainWaves(unittest.TestCase):
         self.assertIn("gate is closed", lines[0][1])
         self.assertNotIn("No wave", lines[0][1])
 
-    def test_distant_wave_is_not_described_in_normal_mode(self):
-        # Bands kilometres beyond the map range are not visible, so no
-        # nearest-zone distance is stated for them.
+    def test_distant_wave_beyond_map_is_still_reported(self):
+        # Beyond the 4 km map range the wave is not drawn, but its
+        # lenticular cloud is visible in the sim: report the lift's
+        # distance instead of denying any wave nearby.
         lines = waves(
             [self.source()],
             wave_bands=[
@@ -382,8 +383,17 @@ class TestExplainWaves(unittest.TestCase):
                 band("Sink", center_east_m=12500.0),
             ],
         )
-        self.assertIn("No wave nearby.", lines[0][1])
+        self.assertIn(
+            "nearest wave lift is 8900 m away to the E.", lines[0][1]
+        )
         self.assertNotIn("between", lines[0][1])
+
+    def test_wave_beyond_reporting_range_is_not_described(self):
+        lines = waves(
+            [self.source()],
+            wave_bands=[band("Lift", center_east_m=25000.0)],
+        )
+        self.assertIn("No wave nearby.", lines[0][1])
         self.assertNotIn("away", lines[0][1])
 
     def test_nearest_visible_wave_gives_distance_and_direction(self):
@@ -526,6 +536,25 @@ class TestExplainWaves(unittest.TestCase):
                 )
             ],
             wave_bands=[band("Lift", center_east_m=3000.0, strength=0.01)],
+        )
+
+        self.assertIn("forming nearby", lines[0][1])
+
+    def test_far_rendering_wave_is_still_called_forming(self):
+        # Crest beyond map range but its rendering-in bands are not
+        # visible yet: forming, not a denial (the lenticular cloud
+        # is already visible in the sim ahead).
+        lines = waves(
+            [
+                self.source(
+                    state="active",
+                    strength=0.5,
+                    render_strength=0.05,
+                    east_m=11600.0,
+                    north_m=0.0,
+                )
+            ],
+            wave_bands=[band("Lift", center_east_m=12000.0, strength=0.01)],
         )
 
         self.assertIn("forming nearby", lines[0][1])

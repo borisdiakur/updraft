@@ -432,7 +432,13 @@ WAVE_ROTOR_GUST_PEAK_MPS = 5.0
 
 LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M = 2500.0
 LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M = 800.0
-LENTICULAR_CREATE_MIN_SOURCE_STRENGTH = 0.20
+# Clouds fade with their wave by sinking: at this render strength a
+# cloud is at the full cloud level, below it sinks toward this far
+# under the crest (hidden by the terrain, then removed). There is no
+# separate creation threshold any more — instances emerge from under
+# the crest as the source renders in.
+LENTICULAR_FULL_ALTITUDE_MIN_SOURCE_STRENGTH = 0.20
+LENTICULAR_SUNK_BELOW_CREST_M = 500.0
 LENTICULAR_REMOVE_MIN_SOURCE_STRENGTH = 0.005
 LENTICULAR_INSPECTION_BASE_OFFSET_M = 600.0
 LENTICULAR_INSPECTION_ALTITUDE_STEP_M = 900.0

@@ -25,8 +25,8 @@ from src.updraft import lenticular_clouds as src_lenticular_clouds
 from src.updraft import terrain_state as src_terrain_state
 from src.updraft import weather_state as src_weather_state
 from updraft.constants import (
-    LENTICULAR_CREATE_MIN_SOURCE_STRENGTH,
     LENTICULAR_CLOUD_NAMES,
+    LENTICULAR_FULL_ALTITUDE_MIN_SOURCE_STRENGTH,
     LENTICULAR_INSPECTION_ALTITUDE_STEP_M,
     LENTICULAR_INSPECTION_BASE_OFFSET_M,
     LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
@@ -83,7 +83,9 @@ class TestLenticularCloudRenderer(unittest.TestCase):
         source = {
             "source_id": 1,
             "state": "active",
-            "render_strength": max(0.5, LENTICULAR_CREATE_MIN_SOURCE_STRENGTH),
+            "render_strength": max(
+                0.5, LENTICULAR_FULL_ALTITUDE_MIN_SOURCE_STRENGTH
+            ),
             "crest_elevation_msl_m": 1500.0,
             "latitude": 47.0,
             "longitude": 11.0,
@@ -153,6 +155,129 @@ class TestLenticularCloudRenderer(unittest.TestCase):
         renderer.update(wave_map, weather, settings)
         self.assertEqual(len(renderer.instances), 0)
         self.assertEqual(len(self.fake_xp.destroyed), 1)
+
+
+    def test_clouds_follow_the_smoothed_geometry_wind(self):
+        # Cloud placement uses the smoothed geometry wind the bands
+        # glide along, not the raw sampled wind (which can jump).
+        renderer = LenticularCloudRenderer()
+        settings = Settings()
+        settings.lenticular_clouds_enabled = True
+        source = {
+            "source_id": 1,
+            "state": "active",
+            "render_strength": 1.0,
+            "crest_elevation_msl_m": 1500.0,
+            "latitude": 47.0,
+            "longitude": 11.0,
+            "bearing_degrees": 180.0,
+        }
+        wave_map = types.SimpleNamespace(
+            regional_sources=[source],
+            wind_to_bearing_degrees=90.0,
+            _geometry_wind_bearing=lambda: 0.0,
+            lenticular_distances=lambda: (3750.0, 8750.0),
+        )
+        weather = types.SimpleNamespace(
+            available=True,
+            cloud_layers=[
+                {"type": "Stratus", "base_msl_m": 2800.0, "top_msl_m": 3200.0}
+            ],
+        )
+
+        renderer.update(wave_map, weather, settings)
+
+        self.assertEqual(len(renderer.instances), 2)
+        for pos in self.fake_xp.positions.values():
+            # North (smoothed 0 deg), not east (raw 90 deg):
+            # z is latitude*100 in the fake, x is longitude*100.
+            self.assertGreater(pos[2], 4702.0)
+            self.assertLess(pos[0], 1100.05)
+
+    def test_all_clouds_share_one_level_and_unsuitable_crest_gets_none(self):
+        renderer = LenticularCloudRenderer()
+        settings = Settings()
+        settings.lenticular_clouds_enabled = True
+
+        def located(source_id, crest_msl_m):
+            return {
+                "source_id": source_id,
+                "state": "active",
+                "render_strength": 1.0,
+                "crest_elevation_msl_m": crest_msl_m,
+                "latitude": 47.0,
+                "longitude": 11.0,
+                "bearing_degrees": 180.0,
+            }
+
+        wave_map = types.SimpleNamespace(
+            regional_sources=[
+                located(1, 1500.0),
+                located(2, 2000.0),
+                # Crest too high for the shared level (3000 < 2600+800):
+                # this source gets no cloud rather than a lower one.
+                located(3, 2600.0),
+            ],
+            wind_to_bearing_degrees=90.0,
+            lenticular_distances=lambda: (3750.0, 8750.0),
+        )
+        weather = types.SimpleNamespace(
+            available=True,
+            cloud_layers=[
+                {"type": "Stratus", "base_msl_m": 2800.0, "top_msl_m": 3200.0}
+            ],
+        )
+
+        renderer.update(wave_map, weather, settings)
+
+        self.assertEqual(
+            {key[0] for key in renderer.instances}, {1, 2}
+        )
+        self.assertEqual(
+            {pos[1] for pos in self.fake_xp.positions.values()}, {3000.0}
+        )
+
+    def test_cloud_sinks_as_its_wave_fades(self):
+        renderer = LenticularCloudRenderer()
+        settings = Settings()
+        settings.lenticular_clouds_enabled = True
+        source = {
+            "source_id": 1,
+            "state": "active",
+            "render_strength": 1.0,
+            "crest_elevation_msl_m": 1500.0,
+            "latitude": 47.0,
+            "longitude": 11.0,
+            "bearing_degrees": 180.0,
+        }
+        wave_map = types.SimpleNamespace(
+            regional_sources=[source],
+            wind_to_bearing_degrees=90.0,
+            lenticular_distances=lambda: (3750.0, 8750.0),
+        )
+        weather = types.SimpleNamespace(
+            available=True,
+            cloud_layers=[
+                {"type": "Stratus", "base_msl_m": 2800.0, "top_msl_m": 3200.0}
+            ],
+        )
+
+        renderer.update(wave_map, weather, settings)
+        for pos in self.fake_xp.positions.values():
+            self.assertAlmostEqual(pos[1], 3000.0)
+
+        # Halfway to the full-altitude threshold: sunk halfway from
+        # the level toward under the crest, fading with the wave.
+        source["render_strength"] = 0.1
+        renderer.update(wave_map, weather, settings)
+        for pos in self.fake_xp.positions.values():
+            self.assertAlmostEqual(pos[1], 2000.0)
+
+        source["render_strength"] = 0.01
+        renderer.update(wave_map, weather, settings)
+        self.assertEqual(len(renderer.instances), 2)
+        for pos in self.fake_xp.positions.values():
+            self.assertAlmostEqual(pos[1], 1100.0)
 
 
 def _wave_source(source_id, latitude=47.0):
@@ -249,6 +374,30 @@ class TestCloudShapeSelection(unittest.TestCase):
 
         self.assertEqual(len(renderer.instances), 10)
         self.assertGreater(len(set(renderer.source_shapes.values())), 1)
+
+    def test_shapes_never_repeat_across_live_sources(self):
+        class FirstChoice:
+            def choice(self, seq):
+                return seq[0]
+
+        renderer = LenticularCloudRenderer(rng=FirstChoice())
+        weather = types.SimpleNamespace(
+            available=True,
+            cloud_layers=[
+                {"type": "Stratus", "base_msl_m": 2800.0, "top_msl_m": 3200.0}
+            ],
+        )
+
+        renderer.update(
+            _wave_map([_wave_source(1), _wave_source(2)]),
+            weather,
+            self.settings,
+        )
+
+        self.assertEqual(len(renderer.instances), 4)
+        first_pair = set(renderer.source_shapes[1])
+        second_pair = set(renderer.source_shapes[2])
+        self.assertTrue(first_pair.isdisjoint(second_pair))
 
     def test_assets_load_once_and_are_reused(self):
         renderer = LenticularCloudRenderer(rng=random.Random(2))
