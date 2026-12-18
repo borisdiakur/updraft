@@ -150,10 +150,18 @@ class TestLenticularCloudRenderer(unittest.TestCase):
         self.assertEqual(len(renderer.instances), 1)
 
         # The blocker moves in front of the first cloud too: the
-        # existing instance must be destroyed, not left frozen.
+        # existing instance sinks out over its fade duration instead
+        # of popping, and is destroyed only when the sink completes.
         source["blocked_downwind_m"] = 1000.0
         renderer.update(wave_map, weather, settings)
         self.assertEqual(len(renderer.instances), 0)
+        self.assertEqual(len(self.fake_xp.destroyed), 0)
+        self.assertEqual(len(renderer.fading_instances), 1)
+
+        for _ in range(130):
+            renderer.update(wave_map, weather, settings)
+
+        self.assertEqual(len(renderer.fading_instances), 0)
         self.assertEqual(len(self.fake_xp.destroyed), 1)
 
 
@@ -267,17 +275,113 @@ class TestLenticularCloudRenderer(unittest.TestCase):
             self.assertAlmostEqual(pos[1], 3000.0)
 
         # Halfway to the full-altitude threshold: sunk halfway from
-        # the level toward under the crest, fading with the wave.
+        # the level toward deep under the crest (below even low lee
+        # terrain), fading with the wave.
         source["render_strength"] = 0.1
         renderer.update(wave_map, weather, settings)
         for pos in self.fake_xp.positions.values():
-            self.assertAlmostEqual(pos[1], 2000.0)
+            self.assertAlmostEqual(pos[1], 500.0)
 
         source["render_strength"] = 0.01
         renderer.update(wave_map, weather, settings)
         self.assertEqual(len(renderer.instances), 2)
         for pos in self.fake_xp.positions.values():
-            self.assertAlmostEqual(pos[1], 1100.0)
+            self.assertAlmostEqual(pos[1], -1750.0)
+
+    def test_cloud_fades_out_when_its_source_disappears(self):
+        renderer = LenticularCloudRenderer()
+        settings = Settings()
+        settings.lenticular_clouds_enabled = True
+        source = _wave_source(1)
+        wave_map = _wave_map([source])
+        weather = types.SimpleNamespace(
+            available=True,
+            cloud_layers=[
+                {"type": "Stratus", "base_msl_m": 2800.0, "top_msl_m": 3200.0}
+            ],
+        )
+
+        renderer.update(wave_map, weather, settings)
+        self.assertEqual(len(renderer.instances), 2)
+        initial_altitudes = {
+            pos[1] for pos in self.fake_xp.positions.values()
+        }
+
+        wave_map.regional_sources = []
+        renderer.update(wave_map, weather, settings)
+        self.assertEqual(len(renderer.instances), 0)
+        self.assertEqual(len(renderer.fading_instances), 2)
+        self.assertEqual(len(self.fake_xp.destroyed), 0)
+
+        for _ in range(10):
+            renderer.update(wave_map, weather, settings)
+
+        later_altitudes = {
+            pos[1] for pos in self.fake_xp.positions.values()
+        }
+        self.assertTrue(
+            all(
+                later < initial
+                for later, initial in zip(
+                    sorted(later_altitudes), sorted(initial_altitudes)
+                )
+            )
+        )
+
+        for _ in range(130):
+            renderer.update(wave_map, weather, settings)
+
+        self.assertEqual(len(renderer.fading_instances), 0)
+        self.assertEqual(len(self.fake_xp.destroyed), 2)
+
+
+    def test_fade_endpoint_is_below_the_terrain_under_each_cloud(self):
+        # The sink endpoint follows the sampled terrain under each
+        # cloud (not the crest): the first cloud sits over a valley
+        # cell, the second has no sampled terrain near it and falls
+        # back to deep under the crest.
+        renderer = LenticularCloudRenderer()
+        settings = Settings()
+        settings.lenticular_clouds_enabled = True
+        source = {
+            "source_id": 1,
+            "state": "active",
+            "render_strength": 0.1,
+            "crest_elevation_msl_m": 1500.0,
+            "latitude": 47.0,
+            "longitude": 11.0,
+            "bearing_degrees": 180.0,
+            "east_m": 0.0,
+            "north_m": 0.0,
+        }
+        wave_map = types.SimpleNamespace(
+            regional_sources=[source],
+            wind_to_bearing_degrees=90.0,
+            lenticular_distances=lambda: (3750.0, 8750.0),
+            regional_cells={
+                (8, 0): {
+                    "east_m": 3750.0,
+                    "north_m": 0.0,
+                    "sample": {"elevation_msl_m": 800.0},
+                }
+            },
+        )
+        weather = types.SimpleNamespace(
+            available=True,
+            cloud_layers=[
+                {"type": "Stratus", "base_msl_m": 2800.0, "top_msl_m": 3200.0}
+            ],
+        )
+
+        renderer.update(wave_map, weather, settings)
+
+        self.assertEqual(len(self.fake_xp.created), 2)
+        first_cloud = self.fake_xp.positions[self.fake_xp.created[0]]
+        second_cloud = self.fake_xp.positions[self.fake_xp.created[1]]
+        # Sink endpoints: 800-500=300 (valley) vs. 1500-3500=-2000;
+        # at render 0.1 (halfway) altitudes are 1650 and 500.
+        self.assertAlmostEqual(first_cloud[1], 1650.0)
+        self.assertAlmostEqual(second_cloud[1], 500.0)
 
 
 def _wave_source(source_id, latitude=47.0):
@@ -364,6 +468,14 @@ class TestCloudShapeSelection(unittest.TestCase):
         source["render_strength"] = 0.0
         renderer.update(wave_map, None, self.settings)
         self.assertEqual(renderer.instances, {})
+        # Sinking out now (not popped): shapes are freed only once
+        # the fade completes.
+        self.assertEqual(renderer.source_shapes[1], picked)
+
+        for _ in range(60):
+            renderer.update(wave_map, None, self.settings)
+
+        self.assertEqual(renderer.fading_instances, {})
         self.assertNotIn(1, renderer.source_shapes)
 
     def test_sources_pick_independently(self):

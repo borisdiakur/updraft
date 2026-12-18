@@ -7,6 +7,7 @@ from pathlib import Path
 from XPPython3 import xp
 
 from .constants import (
+    AIRCRAFT_UPDATE_INTERVAL_SECONDS,
     LENTICULAR_CLOUD_NAMES,
     LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M,
     LENTICULAR_FULL_ALTITUDE_MIN_SOURCE_STRENGTH,
@@ -14,9 +15,12 @@ from .constants import (
     LENTICULAR_INSPECTION_BASE_OFFSET_M,
     LENTICULAR_INSPECTION_SECONDARY_STACK_EAST_M,
     LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M,
+    LENTICULAR_FALLBACK_SUNK_BELOW_CREST_M,
     LENTICULAR_REMOVE_MIN_SOURCE_STRENGTH,
-    LENTICULAR_SUNK_BELOW_CREST_M,
+    LENTICULAR_SUNK_BELOW_TERRAIN_M,
     WAVE_ALTITUDE_TOP_FADE_START_MSL_M,
+    WAVE_BAND_FADE_ESTABLISHED_SECONDS,
+    WAVE_BAND_FADE_SECONDS,
 )
 
 OBJECT_DIRECTORY = "Resources/plugins/PythonPlugins/updraft/clouds/"
@@ -69,6 +73,13 @@ class LenticularCloudRenderer:
         self.failed_assets = set()
         self.source_shapes = {}
         self.instances = {}
+        # Instances sinking out after their source stopped being
+        # eligible (blocked, unsuitable level, source gone): they
+        # fade by descending over their entry's duration instead of
+        # popping out, and revive if the source becomes eligible again.
+        self.fading_instances = {}
+        self._instance_sources = {}
+        self._instance_altitudes = {}
         self.stack_instances = {}
         self.stack_origin = None
         self.stack_layout = []
@@ -119,6 +130,8 @@ class LenticularCloudRenderer:
         # a scatter of per-source altitudes.
         cloud_level_msl_m = self._cloud_level(weather, eligible_sources)
 
+        self._advance_fading_instances()
+
         for source in eligible_sources:
             source_id = source["source_id"]
             crest_elevation_msl_m = source.get("crest_elevation_msl_m")
@@ -126,11 +139,7 @@ class LenticularCloudRenderer:
             if crest_elevation_msl_m is None:
                 continue
 
-            cloud_altitude_msl_m = self._rendered_altitude(
-                source, cloud_level_msl_m
-            )
-
-            if cloud_altitude_msl_m is None:
+            if self._rendered_altitude(source, cloud_level_msl_m) is None:
                 continue
 
             source_wind_bearing = wind_to_bearing_degrees
@@ -159,8 +168,27 @@ class LenticularCloudRenderer:
                 ):
                     continue
 
+                # Fade endpoint is under this cloud's own terrain, so
+                # the cloud sinks out of sight there instead of at a
+                # crest-relative depth that lee valleys undercut.
+                cloud_altitude_msl_m = self._rendered_altitude(
+                    source,
+                    cloud_level_msl_m,
+                    self._sunk_altitude_msl(
+                        wave_map, source, source_wind_bearing, distance_m
+                    ),
+                )
+
+                if cloud_altitude_msl_m is None:
+                    continue
+
                 key = (source_id, cloud_index)
                 instance = self.instances.get(key)
+
+                if instance is None and key in self.fading_instances:
+                    # The source is eligible again: cancel its fade-out.
+                    instance = self.fading_instances.pop(key)["instance"]
+                    self.instances[key] = instance
 
                 if instance is None:
                     instance = self._create_instance(
@@ -173,6 +201,8 @@ class LenticularCloudRenderer:
                     self.instances[key] = instance
 
                 active_keys.add(key)
+                self._instance_sources[key] = dict(source)
+                self._instance_altitudes[key] = cloud_altitude_msl_m
 
                 # Reposition every frame. WaveMap deliberately smooths
                 # source movement, and existing cloud instances need to
@@ -227,28 +257,72 @@ class LenticularCloudRenderer:
                 )
 
                 if bearing is not None and cloud_index in cloud_distances_m:
+                    distance_m = cloud_distances_m[cloud_index]
+                    sunk_altitude_msl_m = self._rendered_altitude(
+                        source,
+                        cloud_level_msl_m,
+                        self._sunk_altitude_msl(
+                            wave_map, source, bearing, distance_m
+                        ),
+                    )
                     self._position_cloud(
                         self.instances[key],
                         source,
                         bearing,
-                        cloud_distances_m[cloud_index],
-                        rendered_altitude_msl_m,
+                        distance_m,
+                        sunk_altitude_msl_m,
                     )
+                    self._instance_sources[key] = dict(source)
+                    self._instance_altitudes[key] = sunk_altitude_msl_m
 
+                continue
+
+            # Not retained: sink out over the fade duration instead of
+            # popping (unless already sunk deep by render decay, or
+            # no snapshot exists to fade from).
+            fade_source = (
+                source
+                if source is not None
+                else self._instance_sources.get(key)
+            )
+            fade_bearing = (
+                fade_source.get(
+                    "last_render_wind_to_bearing_degrees",
+                    wind_to_bearing_degrees,
+                )
+                if fade_source is not None
+                else wind_to_bearing_degrees
+            )
+            fade_distance_m = cloud_distances_m.get(cloud_index)
+            fade_to_altitude_msl_m = (
+                self._sunk_altitude_msl(
+                    wave_map, fade_source, fade_bearing, fade_distance_m
+                )
+                if fade_source is not None and fade_distance_m is not None
+                else None
+            )
+
+            if self._begin_fade_out(
+                key,
+                source,
+                rendered_altitude_msl_m,
+                fade_distance_m,
+                wind_to_bearing_degrees,
+                fade_to_altitude_msl_m,
+            ):
                 continue
 
             xp.destroyInstance(self.instances[key])
             del self.instances[key]
+            self._instance_sources.pop(key, None)
+            self._instance_altitudes.pop(key, None)
+            self._forget_source_if_gone(source_id)
 
-            if not any(
-                existing_id == source_id
-                for existing_id, _ in self.instances
-            ):
-                self.source_shapes.pop(source_id, None)
+        visible_count = len(self.instances) + len(self.fading_instances)
 
-        if self.instances:
+        if visible_count:
             self.message = (
-                f"Lenticular clouds active: {len(self.instances)} clouds "
+                f"Lenticular clouds active: {visible_count} clouds "
                 f"across {len(eligible_sources)} visual wave sources."
             )
         else:
@@ -264,8 +338,133 @@ class LenticularCloudRenderer:
         for instance in self.instances.values():
             xp.destroyInstance(instance)
 
+        for entry in self.fading_instances.values():
+            xp.destroyInstance(entry["instance"])
+
         self.instances.clear()
+        self.fading_instances.clear()
+        self._instance_sources.clear()
+        self._instance_altitudes.clear()
         self.source_shapes.clear()
+
+    def _forget_source_if_gone(self, source_id):
+        if not any(
+            existing_id == source_id
+            for existing_id, _ in self.instances
+        ) and not any(
+            existing_id == source_id
+            for existing_id, _ in self.fading_instances
+        ):
+            self.source_shapes.pop(source_id, None)
+
+    def _begin_fade_out(
+        self,
+        key,
+        source,
+        rendered_altitude_msl_m,
+        distance_m,
+        fallback_bearing,
+        to_altitude_msl_m=None,
+    ):
+        """Move an instance into sinking fade-out; False = destroy now.
+
+        Already-sunk instances (render decayed to the removal
+        threshold, altitude deep under the local terrain) are
+        destroyed at once — invisible already, so no pop. Everything
+        else (newly blocked, unsuitable level, source gone) sinks
+        over a strength-scaled duration from its current altitude to
+        below the terrain under the cloud, so even a distant cloud
+        dissolves instead of vanishing against low lee terrain.
+        """
+        snapshot = (
+            dict(source)
+            if source is not None
+            else self._instance_sources.get(key)
+        )
+
+        if snapshot is None or distance_m is None:
+            return False
+
+        render_strength = float(snapshot.get("render_strength", 0.0))
+
+        if (
+            source is not None
+            and rendered_altitude_msl_m is not None
+            and render_strength <= LENTICULAR_REMOVE_MIN_SOURCE_STRENGTH
+        ):
+            return False
+
+        crest_elevation_msl_m = snapshot.get("crest_elevation_msl_m")
+
+        if crest_elevation_msl_m is None:
+            return False
+
+        bearing = snapshot.get(
+            "last_render_wind_to_bearing_degrees", fallback_bearing
+        )
+
+        if bearing is None:
+            bearing = fallback_bearing
+
+        if bearing is None:
+            return False
+
+        from_altitude_msl_m = self._instance_altitudes.get(
+            key, rendered_altitude_msl_m
+        )
+
+        if from_altitude_msl_m is None:
+            from_altitude_msl_m = float(crest_elevation_msl_m)
+
+        instance = self.instances.pop(key)
+        self.fading_instances[key] = {
+            "instance": instance,
+            "source": snapshot,
+            "bearing": bearing,
+            "distance_m": distance_m,
+            "age_seconds": 0.0,
+            "duration_seconds": (
+                WAVE_BAND_FADE_SECONDS
+                + WAVE_BAND_FADE_ESTABLISHED_SECONDS
+                * min(1.0, render_strength)
+            ),
+            "from_altitude_msl_m": float(from_altitude_msl_m),
+            "to_altitude_msl_m": (
+                float(to_altitude_msl_m)
+                if to_altitude_msl_m is not None
+                else float(crest_elevation_msl_m)
+                - LENTICULAR_FALLBACK_SUNK_BELOW_CREST_M
+            ),
+        }
+        return True
+
+    def _advance_fading_instances(self):
+        for key, entry in list(self.fading_instances.items()):
+            entry["age_seconds"] += AIRCRAFT_UPDATE_INTERVAL_SECONDS
+            fraction = (
+                entry["age_seconds"] / entry["duration_seconds"]
+            )
+
+            if fraction >= 1.0:
+                xp.destroyInstance(entry["instance"])
+                del self.fading_instances[key]
+                self._instance_sources.pop(key, None)
+                self._instance_altitudes.pop(key, None)
+                self._forget_source_if_gone(key[0])
+                continue
+
+            altitude_msl_m = entry["from_altitude_msl_m"] + (
+                entry["to_altitude_msl_m"]
+                - entry["from_altitude_msl_m"]
+            ) * fraction
+            self._position_cloud(
+                entry["instance"],
+                entry["source"],
+                entry["bearing"],
+                entry["distance_m"],
+                altitude_msl_m,
+            )
+            self._instance_altitudes[key] = altitude_msl_m
 
     def _clear_stack_instances(self):
         for instance in self.stack_instances.values():
@@ -502,16 +701,90 @@ class LenticularCloudRenderer:
 
         return max(crests) + LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M
 
-    def _rendered_altitude(self, source, cloud_level_msl_m):
+    def _sunk_altitude_msl(self, wave_map, source, bearing_degrees, distance_m):
+        """Endpoint of the cloud fade: below the terrain under the cloud.
+
+        The cloud fades with its wave by sinking from the cloud level
+        to under the local ground, so whichever way the wave's render
+        fade goes — wherever the cloud sits, in a valley or on a
+        plateau — it is occluded by terrain at the end instead of
+        popping out while still above low lee ground. Falls back to
+        deep under the crest when no sampled terrain is near.
+        """
+        crest_elevation_msl_m = source.get("crest_elevation_msl_m")
+        fallback_msl_m = (
+            float(crest_elevation_msl_m)
+            - LENTICULAR_FALLBACK_SUNK_BELOW_CREST_M
+            if crest_elevation_msl_m is not None
+            else None
+        )
+        east_m = source.get("east_m")
+        north_m = source.get("north_m")
+
+        if (
+            east_m is None
+            or north_m is None
+            or bearing_degrees is None
+        ):
+            return fallback_msl_m
+
+        bearing_radians = math.radians(bearing_degrees)
+        cloud_east_m = east_m + distance_m * math.sin(bearing_radians)
+        cloud_north_m = north_m + distance_m * math.cos(bearing_radians)
+        terrain_msl_m = self._terrain_near_msl(
+            wave_map, cloud_east_m, cloud_north_m
+        )
+
+        if terrain_msl_m is None:
+            return fallback_msl_m
+
+        return terrain_msl_m - LENTICULAR_SUNK_BELOW_TERRAIN_M
+
+    @staticmethod
+    def _terrain_near_msl(wave_map, east_m, north_m):
+        """Sampled terrain elevation nearest a point, or None if far.
+
+        Uses WaveMap's sampled regional cells (500 m grid, retained
+        well beyond the scan window); nearest within 3 km counts.
+        """
+        cells = getattr(wave_map, "regional_cells", None) or {}
+        best_msl_m = None
+        best_distance_sq_m = 3000.0 * 3000.0
+
+        for cell in cells.values():
+            if not isinstance(cell, dict):
+                continue
+
+            sample = cell.get("sample")
+            cell_east_m = cell.get("east_m")
+            cell_north_m = cell.get("north_m")
+
+            if sample is None or cell_east_m is None or cell_north_m is None:
+                continue
+
+            distance_sq_m = (cell_east_m - east_m) ** 2 + (
+                cell_north_m - north_m
+            ) ** 2
+
+            if distance_sq_m < best_distance_sq_m:
+                elevation_msl_m = sample.get("elevation_msl_m")
+
+                if elevation_msl_m is not None:
+                    best_distance_sq_m = distance_sq_m
+                    best_msl_m = float(elevation_msl_m)
+
+        return best_msl_m
+
+    def _rendered_altitude(self, source, cloud_level_msl_m, sunk_msl_m=None):
         """Altitude for a source's clouds at its current render strength.
 
-        Clouds fade with their wave by sinking: full level at or
-        above the full-altitude threshold, sinking toward under the
-        crest (hidden by the terrain) as render strength falls to
-        the removal threshold, so a dying wave's clouds descend and
-        vanish with it instead of staying at full presence and then
-        popping out. Returns None when the shared level is unusable
-        for this crest (too low above it, or no level at all).
+        Clouds fade with their wave by sinking from the shared cloud
+        level toward the sunk endpoint (under the local terrain, see
+        `_sunk_altitude_msl`) as render strength falls, so a dying
+        wave's clouds descend and vanish with it instead of staying
+        at full presence and then popping out. Returns None when the
+        shared level is unusable for this crest (too low above it,
+        or no level at all).
         """
         if cloud_level_msl_m is None:
             return None
@@ -529,9 +802,11 @@ class LenticularCloudRenderer:
         ):
             return None
 
-        sunk_msl_m = (
-            crest_elevation_msl_m - LENTICULAR_SUNK_BELOW_CREST_M
-        )
+        if sunk_msl_m is None:
+            sunk_msl_m = (
+                crest_elevation_msl_m
+                - LENTICULAR_FALLBACK_SUNK_BELOW_CREST_M
+            )
         factor = min(
             1.0,
             max(

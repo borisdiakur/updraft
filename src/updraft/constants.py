@@ -413,7 +413,7 @@ WAVE_BLOCKING_CONFIRM_SECONDS = 6.0
 # evidence. Bands beyond a blocker are cut from the rebuilt geometry
 # but fade out in place as ghosts; bands before the blocker are valid
 # wave and are not faded for a far-downwind blocker.
-WAVE_BLOCKING_CONFIRM_SECONDS_ESTABLISHED = 30.0
+WAVE_BLOCKING_CONFIRM_SECONDS_ESTABLISHED = 60.0
 # Margin around the scanned window within which an active source's
 # crest still counts as observable for detection-miss purposes.
 WAVE_SOURCE_OBSERVABLE_MARGIN_M = 2000.0
@@ -434,11 +434,18 @@ LENTICULAR_DEFAULT_HEIGHT_ABOVE_CREST_M = 2500.0
 LENTICULAR_LAYER_MIN_HEIGHT_ABOVE_CREST_M = 800.0
 # Clouds fade with their wave by sinking: at this render strength a
 # cloud is at the full cloud level, below it sinks toward this far
-# under the crest (hidden by the terrain, then removed). There is no
-# separate creation threshold any more — instances emerge from under
-# the crest as the source renders in.
+# under the crest (hidden by the terrain, then removed). The sink
+# depth must clear even low lee terrain far downwind of the crest,
+# or a distant cloud pops out still visible against the valley.
+# There is no separate creation threshold any more — instances emerge
+# from under the crest as the source renders in.
 LENTICULAR_FULL_ALTITUDE_MIN_SOURCE_STRENGTH = 0.20
-LENTICULAR_SUNK_BELOW_CREST_M = 500.0
+# Fade-out endpoint is below the terrain under the cloud itself (the
+# crest is the wrong reference: lee terrain sits far below it), by
+# this margin. With no terrain sample near the cloud, fall back to
+# this far under the crest instead.
+LENTICULAR_SUNK_BELOW_TERRAIN_M = 500.0
+LENTICULAR_FALLBACK_SUNK_BELOW_CREST_M = 3500.0
 LENTICULAR_REMOVE_MIN_SOURCE_STRENGTH = 0.005
 LENTICULAR_INSPECTION_BASE_OFFSET_M = 600.0
 LENTICULAR_INSPECTION_ALTITUDE_STEP_M = 900.0

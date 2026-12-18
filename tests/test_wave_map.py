@@ -756,7 +756,7 @@ class TestWaveMap(unittest.TestCase):
                 any(band.get("_ghost") for band in wmap.wave_bands)
             )
 
-        for _ in range(13):
+        for _ in range(28):
             wmap._build_geometry(2.0)
 
         # Confirmed blocking stops the emitted bands, but the ones
@@ -805,8 +805,8 @@ class TestWaveMap(unittest.TestCase):
         wmap.blocking_cells = [(3000.0, 0.3 * spacing, 0.0)]
 
         # Established source: the longer confirm holds the unblocked
-        # geometry for 30 s of builds before suppression.
-        for _ in range(16):
+        # geometry for 60 s of builds before suppression.
+        for _ in range(31):
             wmap._build_geometry(2.0)
 
         # No band is emitted any more; what remains only fades out.
@@ -1536,8 +1536,10 @@ class TestWaveMap(unittest.TestCase):
     def test_established_source_holds_through_long_ineligible_stretch(self):
         # With the environment gate open, an established source at
         # full render holds through ineligible stretches far longer
-        # than the base grace; with the gate closed only the base
-        # grace applies, so storms still shut it down promptly.
+        # than the base grace. A measurement-driven gate closure
+        # (wind spread) holds the same way — the wave itself was not
+        # contradicted — while a storm closure (cumulonimbus) keeps
+        # only the base grace, so storms still shut it down promptly.
         wmap = self._map_with_wind()
         wmap.environment_eligible = True
 
@@ -1563,6 +1565,16 @@ class TestWaveMap(unittest.TestCase):
         self.assertGreater(source["render_strength"], 0.0)
 
         wmap.environment_eligible = False
+        wmap.environment_close_category = "wind_speed_spread"
+        spread_source = established_source()
+        wmap.regional_sources = [spread_source]
+
+        for _ in range(80):  # 20 s: held like an open gate
+            wmap._update_render_strengths(0.25)
+
+        self.assertAlmostEqual(spread_source["render_strength"], 1.0)
+
+        wmap.environment_close_category = "cumulonimbus"
         storm_source = established_source()
         wmap.regional_sources = [storm_source]
 
@@ -1601,6 +1613,76 @@ class TestWaveMap(unittest.TestCase):
             ),
             aligned,
         )
+
+    def test_established_source_geometry_is_frozen_on_confirm(self):
+        # Terrain does not change: once a source is active and
+        # rendering substantially, per-detection candidate variations
+        # must not morph its strength/geometry. Confidence and pose
+        # relocation logic still update.
+        wmap = self._map_with_wind()
+        source = wmap._new_source(self._candidate())
+        source["state"] = "active"
+        source["render_strength"] = 0.5
+        source["terrain_strength"] = 0.8
+        source["half_length_m"] = 2500.0
+        source["score"] = 42.0
+
+        candidate = self._candidate(east_m=100.0)
+        candidate["terrain_strength"] = 0.2
+        candidate["half_length_m"] = 6000.0
+        candidate["score"] = 999.0
+
+        wmap._confirm_source(source, candidate, 1.0)
+
+        self.assertEqual(source["terrain_strength"], 0.8)
+        self.assertEqual(source["half_length_m"], 2500.0)
+        self.assertEqual(source["score"], 42.0)
+        self.assertGreater(source["confidence"], 0.0)
+
+    def test_relocation_confirmed_source_refreshes_geometry(self):
+        wmap = self._map_with_wind()
+        source = wmap._new_source(self._candidate())
+        source["state"] = "active"
+        source["render_strength"] = 0.5
+        source["terrain_strength"] = 0.8
+        source["half_length_m"] = 2500.0
+
+        candidate = self._candidate(east_m=2000.0)
+        candidate["terrain_strength"] = 0.2
+        candidate["half_length_m"] = 6000.0
+
+        for _ in range(4):
+            wmap._confirm_source(source, candidate, 10.0)
+
+        self.assertEqual(source["terrain_strength"], 0.2)
+        self.assertEqual(source["half_length_m"], 6000.0)
+        self.assertEqual(source["target_east_m"], 2000.0)
+
+    def test_source_eligibility_uses_smoothed_wind(self):
+        # A raw wind sample jump (sampler switching site) must not
+        # flap eligibility in one tick: eligibility follows the
+        # smoothed geometry wind, which takes seconds to follow.
+        wmap = WaveMap()
+        wmap.environment_eligible = True
+        wmap.environment_message = "steady"
+        wmap.wind_to_bearing_degrees = 90.0
+        wmap.wind_speed_mps = 15.0
+        wmap._advance_band_spacing(0.25)
+
+        source = self._eligible_source(wmap, 0.0)
+        self.assertTrue(source["wind_eligible"])
+
+        wmap.wind_speed_mps = 0.0
+        wmap.wind_to_bearing_degrees = 0.0
+        wmap._advance_band_spacing(0.25)
+        wmap._set_source_eligibility(source)
+        self.assertTrue(source["wind_eligible"])
+
+        for _ in range(200):
+            wmap._advance_band_spacing(0.25)
+
+        wmap._set_source_eligibility(source)
+        self.assertFalse(source["wind_eligible"])
 
     def test_candidate_overlapping_active_source_creates_nothing(self):
         wmap = self._map_with_wind()

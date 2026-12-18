@@ -39,6 +39,7 @@ class WaveMap:
         self.environment_eligible = False
         self.environment_message = "weather assessment pending"
         self.environment_close_reason = None
+        self.environment_close_category = None
         self.environment_close_seconds = 0.0
         self.wave_reference = None
         self.wave_reference_source_id = None
@@ -55,6 +56,7 @@ class WaveMap:
         self.band_spacing_m = WAVE_BAND_SPACING_MIN_M
         self._smoothed_band_spacing_m = None
         self._smoothed_geometry_wind_degrees = None
+        self._smoothed_wind_speed_mps = None
         # Previous tick's emitted zones and the ghosts of vanished
         # ones, for the zone smoothing in `_smooth_zones`.
         self._previous_bands = []
@@ -1299,16 +1301,6 @@ class WaveMap:
             source["confidence"]
             + WAVE_SOURCE_CONFIDENCE_RISE_PER_SECOND * elapsed_seconds,
         )
-        source["terrain_strength"] = candidate["terrain_strength"]
-        source["span_m"] = candidate["span_m"]
-        source["mean_drop_m"] = candidate["mean_drop_m"]
-        source["score"] = candidate["score"]
-        source["half_length_m"] = candidate["half_length_m"]
-        if candidate.get("crest_shape") is not None:
-            source["crest_shape"] = candidate["crest_shape"]
-        source["crest_elevation_msl_m"] = candidate[
-            "crest_elevation_msl_m"
-        ]
 
         distance = math.hypot(
             candidate["east_m"] - source["east_m"],
@@ -1327,11 +1319,36 @@ class WaveMap:
         else:
             source["relocation_seconds"] = 0.0
 
-        if (
-            source["state"] == "candidate"
-            or source["relocation_seconds"]
+        relocated = (
+            source["relocation_seconds"]
             >= WAVE_SOURCE_RELOCATION_CONFIRM_SECONDS
-        ):
+        )
+        # Determinism for established waves: terrain does not change,
+        # so once a source is active and rendering at a substantial
+        # share, per-detection candidate variations (span/chaining
+        # shifting as the scan window slides) must not morph its
+        # geometry or strength every ~20 s. Geometry refreshes only
+        # for candidates, weak actives, or a relocation-confirmed
+        # re-identification. Pose targets below already gate on the
+        # same relocation confirm; confidence/missing still update.
+        established = (
+            source["state"] == "active"
+            and source.get("render_strength", 0.0) >= 0.3
+        )
+
+        if source["state"] == "candidate" or relocated or not established:
+            source["terrain_strength"] = candidate["terrain_strength"]
+            source["span_m"] = candidate["span_m"]
+            source["mean_drop_m"] = candidate["mean_drop_m"]
+            source["score"] = candidate["score"]
+            source["half_length_m"] = candidate["half_length_m"]
+            if candidate.get("crest_shape") is not None:
+                source["crest_shape"] = candidate["crest_shape"]
+            source["crest_elevation_msl_m"] = candidate[
+                "crest_elevation_msl_m"
+            ]
+
+        if source["state"] == "candidate" or relocated:
             source["target_east_m"] = candidate["east_m"]
             source["target_north_m"] = candidate["north_m"]
             source["target_latitude"] = candidate["latitude"]
@@ -1604,6 +1621,7 @@ class WaveMap:
             self.environment_eligible = True
             self.environment_message = message
             self.environment_close_reason = None
+            self.environment_close_category = None
             self.environment_close_seconds = 0.0
             return
 
@@ -1628,7 +1646,7 @@ class WaveMap:
 
         self.environment_close_reason = None
         self.environment_close_seconds = 0.0
-        self._close_environment(message)
+        self._close_environment(message, reason)
 
     def _environment_confirm_seconds(self, reason):
         if reason == "wind_history":
@@ -1719,9 +1737,10 @@ class WaveMap:
             None,
         )
 
-    def _close_environment(self, message):
+    def _close_environment(self, message, reason=None):
         self.environment_eligible = False
         self.environment_message = message
+        self.environment_close_category = reason
 
     def _steadiness_result(self, message, reason):
         if self.reposition_grace_seconds > 0.0 and self.environment_eligible:
@@ -1904,8 +1923,11 @@ class WaveMap:
             source["eligibility_message"] = "wind unavailable"
             return
 
+        # Angle from the smoothed geometry wind (the wind the bands
+        # are actually laid out along), not the raw sample, so a
+        # sampler site switch cannot flap eligibility in one tick.
         crosswind_angle = self._axis_difference(
-            self.wind_to_bearing_degrees,
+            self._geometry_wind_bearing(),
             source["bearing_degrees"],
         )
         source["crosswind_angle_degrees"] = crosswind_angle
@@ -1927,7 +1949,7 @@ class WaveMap:
         # Gate and strength use the component across this ridge, not the
         # total wind: an oblique wind that is fast overall but weak
         # across the crest forces only a weak wave.
-        across_mps = self.wind_speed_mps * math.sin(
+        across_mps = self._eligibility_wind_speed_mps() * math.sin(
             math.radians(crosswind_angle)
         )
         minimum_mps = (
@@ -1975,11 +1997,19 @@ class WaveMap:
                 source["ineligible_seconds"] += elapsed_seconds
                 # Established sources hold longer through ineligible
                 # stretches (scaled by how strongly they are currently
-                # rendering), unless the environment gate itself is
-                # closed — storms/unsteady wind keep the base grace.
+                # rendering). The exception is a genuinely stormy
+                # environment closure (cumulonimbus / convective air),
+                # which keeps only the base grace; measurement-driven
+                # closures (wind spread/history, weather unavailable)
+                # hold like an open gate, since the wave itself has
+                # not been contradicted — only its wind measurement
+                # has become unreliable for a while.
                 grace_seconds = WAVE_SOURCE_INELIGIBLE_GRACE_SECONDS
 
-                if self.environment_eligible:
+                if self.environment_close_category not in (
+                    "cumulonimbus",
+                    "convective_climb",
+                ):
                     grace_seconds += (
                         WAVE_SOURCE_INELIGIBLE_ESTABLISHED_GRACE_SECONDS
                         * source.get("render_strength", 0.0)
@@ -2480,7 +2510,28 @@ class WaveMap:
                 self._smoothed_geometry_wind_degrees + turn * alpha
             ) % 360.0
 
+        # Eligibility strength uses the same smoothed wind (speed
+        # here), so a sampler switching site (reference/proxy/aircraft)
+        # cannot step a source's strength or eligibility in one tick.
+        if self._smoothed_wind_speed_mps is None:
+            self._smoothed_wind_speed_mps = self.wind_speed_mps
+        else:
+            alpha = self._transition_alpha(
+                max(0.0, float(elapsed_seconds)),
+                WAVE_GEOMETRY_WIND_TRANSITION_SECONDS,
+            )
+            self._smoothed_wind_speed_mps += (
+                self.wind_speed_mps - self._smoothed_wind_speed_mps
+            ) * alpha
+
         return self.band_spacing_m
+
+    def _eligibility_wind_speed_mps(self):
+        """Smoothed wind speed for eligibility (raw before first build)."""
+        if self._smoothed_wind_speed_mps is not None:
+            return self._smoothed_wind_speed_mps
+
+        return self.wind_speed_mps
 
     def _geometry_wind_bearing(self):
         """Wind bearing band centres are laid out along (smoothed)."""
